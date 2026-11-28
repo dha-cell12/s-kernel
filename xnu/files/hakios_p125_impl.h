@@ -241,6 +241,7 @@ unsigned hakios_p127_mode(void)
     return now<(v&~(uint64_t)P127_MASK)?(unsigned)(v&P127_MASK):0;
 }
 uint32_t hakios_p1273_gate_watch,hakios_p1273_last_stop_reason,hakios_p12710_last_stop_subreason;
+uint32_t hakios_p12711_pilot_owner;
 uint64_t hakios_p1273_events[2][P1273_EVENT_COUNT],hakios_p1273_last_stop_lease,hakios_p1273_fault_seq,hakios_p127543_stop_at;
 void hakios_p1273_event(unsigned event,uint64_t count)
 {

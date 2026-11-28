@@ -68,6 +68,10 @@ void hakios_mali_room(void);
 bool hakios_mali_refused(uint32_t owner);
 void hakios_mali_forget(uint32_t owner);
 bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
+bool hakios_mali_reclaim_safe(uint64_t seq);
+bool hakios_mali_unmap_checked(uint64_t gpu,uint64_t size);
+void HakiosMaliReap(void);
+void HakiosMaliP12711Stats(char *out, size_t size);
 
 void HakiosMaliStart(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -229,10 +233,62 @@ struct mali_buffer {
 	MiniIOSurface * surface;
 	uint64_t address, size;
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
+    uint64_t generation;
 	bool user;                              /* pages of the client's, wired while the buffer is there (userBuffer) */
+    bool closing;
+    struct mali_buffer *deferred_next;
+    OSObject *deferred_owner;
 };
 
 static IOLock * gMaliLock;
+/* Rev11: the buffer stays in its original handle slot, and holds its
+ * user-client alive, until the exact submitted sequence is safe. */
+static struct mali_buffer *p11_deferred;
+static uint32_t p11_pending,p11_highwater,p11_reclaimed,p11_pressure,p11_fence_timeout;
+static uint64_t p11_next_generation;
+static uint64_t p11_deferred_bytes;
+static uint32_t p11_wrapped,p11_aligned4,p11_aligned16,p11_full_extent,p11_cache_missing,p11_clean_skipped;
+#define P11_ZOMBIE_LIMIT 128u
+#define P11_ZOMBIE_BYTES (128ull<<20)
+static bool p11_dispose(struct mali_buffer *b){
+    if(!hakios_mali_unmap_checked(b->address,b->size))return false;
+    if(b->user)b->memory->complete();
+    b->memory->release();
+    if(b->surface)MiniIOSurfaceDrop(b->surface);
+    bzero(b,sizeof(*b));
+    return true;
+}
+void HakiosMaliReap(void){
+    if(!gMaliLock || !__atomic_load_n(&p11_pending,__ATOMIC_ACQUIRE))return;
+    IOLockLock(gMaliLock);
+    for(;;){
+        struct mali_buffer **link=&p11_deferred;
+        while(*link && !hakios_mali_reclaim_safe((*link)->last_seq))link=&(*link)->deferred_next;
+        if(!*link)break;
+        struct mali_buffer *b=*link;
+        struct mali_buffer *next=b->deferred_next;
+        OSObject *owner=b->deferred_owner;
+        uint64_t size=b->size;
+        if(!p11_dispose(b))break;
+        *link=next;
+        __atomic_sub_fetch(&p11_deferred_bytes,size,__ATOMIC_RELAXED);
+        __atomic_sub_fetch(&p11_pending,1u,__ATOMIC_RELEASE);
+        __atomic_add_fetch(&p11_reclaimed,1u,__ATOMIC_RELAXED);
+        IOLockUnlock(gMaliLock);
+        owner->release(); /* may destroy the user-client, never under its lock */
+        IOLockLock(gMaliLock);
+    }
+    IOLockUnlock(gMaliLock);
+}
+void HakiosMaliP12711Stats(char *out,size_t size){
+    snprintf(out,size,"version=1 wrapped=%u align4=%u align16=%u full_extent=%u cache_missing=%u clean_skipped=%u deferred=%u deferred_bytes=%llu reclaimed=%u highwater=%u pressure=%u fence_timeout=%u ro_live=0",
+        __atomic_load_n(&p11_wrapped,__ATOMIC_RELAXED),__atomic_load_n(&p11_aligned4,__ATOMIC_RELAXED),
+        __atomic_load_n(&p11_aligned16,__ATOMIC_RELAXED),__atomic_load_n(&p11_full_extent,__ATOMIC_RELAXED),
+        __atomic_load_n(&p11_cache_missing,__ATOMIC_RELAXED),__atomic_load_n(&p11_clean_skipped,__ATOMIC_RELAXED),
+        __atomic_load_n(&p11_pending,__ATOMIC_ACQUIRE),(unsigned long long)__atomic_load_n(&p11_deferred_bytes,__ATOMIC_RELAXED),
+        __atomic_load_n(&p11_reclaimed,__ATOMIC_RELAXED),__atomic_load_n(&p11_highwater,__ATOMIC_RELAXED),
+        __atomic_load_n(&p11_pressure,__ATOMIC_RELAXED),__atomic_load_n(&p11_fence_timeout,__ATOMIC_RELAXED));
+}
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
@@ -264,13 +320,14 @@ static IOLock * gMaliLock;
  */
 static uint32_t gMaliFlush = 1;
 
-static void
+static bool
 flushSurface(MiniIOSurface * s)
 {
-	/* (a surface of fb_zc's scan-out pool is write-combined everywhere: no line of it is in a cache) */
-	if (gMaliFlush && s != NULL && s->kpixels != NULL && s->info.allocSize != 0 && s->scanPhys == 0) {
-		FlushPoC_DcacheRegion((vm_offset_t) s->kpixels, s->info.allocSize);
-	}
+    if(!gMaliFlush || !s || !s->kpixels || !s->info.allocSize)return false;
+    /* Existing scan-out pool is write-combined. No maintenance required. */
+    if(s->scanPhys)return true;
+    FlushPoC_DcacheRegion((vm_offset_t)s->kpixels,s->info.allocSize);
+    return true;
 }
 
 bool
@@ -360,6 +417,7 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fSubmits, fFailed, fRequests;
 	uint32_t                fOwner;                 /* its number among the clients, for the queue (hakios.mali.c) */
 	task_t                  fTask;
+    bool                    fClosing;
 
 	struct mali_buffer * buffer(uint32_t handle);
 	void freeBuffer(struct mali_buffer * b);
@@ -403,6 +461,7 @@ HakiosMaliUserClient::start(IOService * provider)
 	}
 	IOLog("HakiosMali: a client opened the GPU\n");
 	fOwner = (uint32_t) OSIncrementAtomic((SInt32 *) &gMaliClients) + 1;
+    fClosing=false;
 	fBuffers = IONewZero(struct mali_buffer, MALI_BUFFERS);
 	return fBuffers != NULL;
 }
@@ -410,7 +469,7 @@ HakiosMaliUserClient::start(IOService * provider)
 struct mali_buffer *
 HakiosMaliUserClient::buffer(uint32_t handle)
 {
-	if (handle == 0 || handle > MALI_BUFFERS || fBuffers[handle - 1].memory == NULL) {
+	if (fClosing || handle == 0 || handle > MALI_BUFFERS || fBuffers[handle - 1].memory == NULL || fBuffers[handle - 1].closing) {
 		return NULL;
 	}
 	return &fBuffers[handle - 1];
@@ -420,19 +479,18 @@ HakiosMaliUserClient::buffer(uint32_t handle)
 void
 HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
 {
-	/* not while a job queued or running may still use it (jobs are run in a queue) */
-	if (b->last_seq != 0) {
-		(void)hakios_mali_wait(b->last_seq, 2ull * NSEC_PER_SEC);
-	}
-	hakios_mali_unmap(b->address, b->size);
-	if (b->user) {
-		b->memory->complete();          /* (the client's pages unwired) */
-	}
-	b->memory->release();
-	if (b->surface != NULL) {
-		MiniIOSurfaceDrop(b->surface);
-	}
-	bzero(b, sizeof(*b));
+    if(b->deferred_owner)return;
+    b->closing=true;
+    if(hakios_mali_reclaim_safe(b->last_seq) && p11_dispose(b))return;
+    /* Keep the slot reserved and retain the owner even across clientClose.
+     * No wait while holding the global lock, no unsafe timeout unmap. */
+    retain();
+    b->deferred_owner=this;
+    b->deferred_next=p11_deferred;p11_deferred=b;
+    __atomic_add_fetch(&p11_deferred_bytes,b->size,__ATOMIC_RELAXED);
+    uint32_t n=__atomic_add_fetch(&p11_pending,1u,__ATOMIC_RELEASE);
+    if(n>__atomic_load_n(&p11_highwater,__ATOMIC_RELAXED))
+        __atomic_store_n(&p11_highwater,n,__ATOMIC_RELAXED);
 }
 
 /*
@@ -448,6 +506,10 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 {
 	struct mali_buffer * b = NULL;
 	bool mapped = true;
+    if(fClosing || __atomic_load_n(&p11_pending,__ATOMIC_RELAXED)>=P11_ZOMBIE_LIMIT ||
+       __atomic_load_n(&p11_deferred_bytes,__ATOMIC_RELAXED)>=P11_ZOMBIE_BYTES){
+        __atomic_add_fetch(&p11_pressure,1u,__ATOMIC_RELAXED);return NULL;
+    }
 
 	for (uint32_t n = 0; n < MALI_BUFFERS; n++) {
 		uint32_t i = (fNextBuffer + n) % MALI_BUFFERS;
@@ -470,7 +532,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
 
 		/* (hakios_mali_map() takes only memory the kernel manages: pmap_valid_address()) */
-		mapped = phys != 0 && ((flags & kMaliBufferReadOnly) ? hakios_mali_map_read_only(b->address + offset, phys) :
+		mapped = phys != 0 && (phys&4095u)==0 && length>=4096u && ((flags & kMaliBufferReadOnly) ? hakios_mali_map_read_only(b->address + offset, phys) :
 		    hakios_mali_map(b->address + offset, phys));
 	}
 	if (b->address == 0 || !mapped) {
@@ -487,6 +549,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 	}
 	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
 	b->size = size;
+    b->generation=++p11_next_generation;
 	return b;
 }
 
@@ -525,6 +588,25 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
  * HakiosGPU's.
  */
 /* Bounded failure evidence, not an import-policy override. */
+/* Exact backing witness from the rejected request, not a later lookup.
+ * Do not expose user addresses. Full descriptor extent is not a seal. */
+static void p11_wrapped_reject(struct mali_surface *request, MiniIOSurface *s){
+    bool a4=(s->clientAddress&4095u)==0,a16=(s->clientAddress&PAGE_MASK)==0;
+    uint64_t extent=s->client->getLength(),map=s->clientMap?s->clientMap->getLength():0;
+    uint64_t alloc=s->info.allocSize;
+    bool full=a16 && alloc && !(alloc&PAGE_MASK) && extent>=alloc && map>=alloc;
+    __atomic_add_fetch(&p11_wrapped,1u,__ATOMIC_RELAXED);
+    if(a4)__atomic_add_fetch(&p11_aligned4,1u,__ATOMIC_RELAXED);
+    if(a16)__atomic_add_fetch(&p11_aligned16,1u,__ATOMIC_RELAXED);
+    if(full)__atomic_add_fetch(&p11_full_extent,1u,__ATOMIC_RELAXED);
+    if(!s->kpixels || !s->clientMap || map<alloc)__atomic_add_fetch(&p11_cache_missing,1u,__ATOMIC_RELAXED);
+    static unsigned small,large;
+    unsigned *counter=alloc>=1024u*1024u?&large:&small;
+    if((*counter)++<16u)
+        hakios_keep("p12711-mali-import: id=%u describe=%u reason=1 raw=%08x a4=%u a16=%u alloc=%llu desc=%llu map=%llu offset=%u full=%u kp=%u seal=0",
+            request->surface,request->handle==kMaliDescribe,(unsigned)kIOReturnUnsupported,a4,a16,
+            (unsigned long long)alloc,(unsigned long long)extent,(unsigned long long)map,s->info.offset,full,s->kpixels!=NULL);
+}
 static void p12710SurfaceReject(struct mali_surface *request, MiniIOSurface *s, unsigned reason)
 {
 	static volatile SInt32 counts[4];
@@ -550,6 +632,7 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 	}
 	if (s->client != NULL) {                /* a program's own memory with a surface around it: not whole pages */
 		p12710SurfaceReject(request, s, 1);
+        p11_wrapped_reject(request,s);
 		MiniIOSurfaceDrop(s);
 		return kIOReturnUnsupported;
 	}
@@ -578,6 +661,7 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 	}
 	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+            if(fBuffers[i].closing){memory->release();MiniIOSurfaceDrop(s);return kIOReturnBusy;}
 			b = &fBuffers[i];
 			request->handle = i + 1;
 			break;
@@ -763,8 +847,10 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 IOReturn
 HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 {
-	uint32_t count = request->bo_handle_count < 4096 ? request->bo_handle_count : 4096;
+	if(request->bo_handle_count>4096)return kIOReturnBadArgument;
+	uint32_t count = request->bo_handle_count;
 	uint32_t * handles = NULL;
+    uint64_t local_generation[64],*generations=local_generation;
 	MiniIOSurface * clean[16], * written[16];
 	uint32_t seeds[16], cleaned = 0, wrote = 0;
 	uint64_t seq = 0;
@@ -789,6 +875,23 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			return kIOReturnBadArgument;
 		}
 	}
+    if(count>64){
+        generations=(uint64_t*)IOMallocData(count*sizeof(uint64_t));
+        if(!generations){IOFreeData(handles,count*sizeof(uint32_t));return kIOReturnNoMemory;}
+    }
+    IOLockLock(gMaliLock);
+    bool initial_valid=!fClosing;
+    for(uint32_t i=0;initial_valid && i<count;i++){
+        b=buffer(handles[i]&~kMaliSubmitFlags);
+        initial_valid=b!=NULL;
+        if(b)generations[i]=b->generation;
+    }
+    IOLockUnlock(gMaliLock);
+    if(!initial_valid){
+        if(generations!=local_generation)IOFreeData(generations,count*sizeof(uint64_t));
+        if(handles)IOFreeData(handles,count*sizeof(uint32_t));
+        return kIOReturnBadArgument;
+    }
 	/* first what the processors wrote into the surfaces it names, out to memory (flushSurface), a few at a time */
 	for (uint32_t i = 0; gMaliFlush && i < count;) {
 		IOLockLock(gMaliLock);
@@ -796,25 +899,40 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			uint32_t seed = 0;
 
 			b = buffer(handles[i] & ~kMaliSubmitFlags);
-			if (b != NULL && b->surface != NULL && (MiniIOSurfaceLines(b->surface, &seed) || gMaliFlush == 2) &&
+			if (b != NULL && b->generation==generations[i] && b->surface != NULL && (MiniIOSurfaceLines(b->surface, &seed) || gMaliFlush == 2) &&
 			    (clean[cleaned] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
 				seeds[cleaned++] = seed;
 			}
 		}
 		IOLockUnlock(gMaliLock);
 		for (uint32_t k = 0; k < cleaned; k++) {
-			flushSurface(clean[k]);
-			MiniIOSurfaceCleaned(clean[k], seeds[k]);
+			if(flushSurface(clean[k]))MiniIOSurfaceCleaned(clean[k], seeds[k]);
+            else __atomic_add_fetch(&p11_clean_skipped,1u,__ATOMIC_RELAXED);
 			MiniIOSurfaceDrop(clean[k]);
 		}
 		cleaned = 0;
 	}
 	IOLockLock(gMaliLock);
-	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {
-		IOLockUnlock(gMaliLock);
-		hakios_mali_room();
-		IOLockLock(gMaliLock);
-	}
+    for(;;){
+        /* The close path may have run while cache maintenance or queue
+         * admission released the lock. Never enqueue a closing handle. */
+        bool valid=!fClosing;
+        for(uint32_t i=0;valid && i<count;i++){
+            b=buffer(handles[i]&~kMaliSubmitFlags);
+            valid=b && b->generation==generations[i];
+        }
+        if(!valid){
+            IOLockUnlock(gMaliLock);
+            if(generations!=local_generation)IOFreeData(generations,count*sizeof(uint64_t));
+            if(handles)IOFreeData(handles,count*sizeof(uint32_t));
+            return kIOReturnBadArgument;
+        }
+        seq=hakios_mali_enqueue_for(request->jc,request->requirements&PANFROST_JD_REQ_FS,fOwner);
+        if(seq)break;
+        IOLockUnlock(gMaliLock);
+        hakios_mali_room();
+        IOLockLock(gMaliLock);
+    }
 	for (uint32_t i = 0; i < count; i++) {
 		b = buffer(handles[i] & ~kMaliSubmitFlags);
 		if (b == NULL) {
@@ -833,6 +951,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		MiniIOSurfaceWritten(written[k]);
 		MiniIOSurfaceDrop(written[k]);
 	}
+    if(generations!=local_generation)IOFreeData(generations,count*sizeof(uint64_t));
 	if (handles != NULL) {
 		IOFreeData(handles, count * sizeof(uint32_t));
 	}
@@ -847,38 +966,35 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 IOReturn
 HakiosMaliUserClient::closeBuffer(uint32_t handle)
 {
-	struct mali_buffer * b;
-	uint64_t seq;
-
-	IOLockLock(gMaliLock);
-	b = buffer(handle);
-	seq = b != NULL ? b->last_seq : 0;
-	IOLockUnlock(gMaliLock);
-	if (b == NULL) {
-		return kIOReturnNotFound;
-	}
-	if (seq != 0) {
-		(void)hakios_mali_wait(seq, 2ull * NSEC_PER_SEC);
-	}
-	IOLockLock(gMaliLock);
-	b = buffer(handle);
-	if (b != NULL) {
-		freeBuffer(b);
-	}
-	IOLockUnlock(gMaliLock);
-	return b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+    IOLockLock(gMaliLock);
+    struct mali_buffer *b=buffer(handle);
+    if(!b){IOLockUnlock(gMaliLock);return kIOReturnNotFound;}
+    b->closing=true;
+    uint64_t seq=b->last_seq,gen=b->generation;
+    IOLockUnlock(gMaliLock);
+    /* Preserve the normal synchronous close; timeout is not permission
+     * to unmap. Slot generation protects the out-of-lock wait. */
+    if(seq && !hakios_mali_wait(seq,2ull*NSEC_PER_SEC))
+        __atomic_add_fetch(&p11_fence_timeout,1u,__ATOMIC_RELAXED);
+    IOLockLock(gMaliLock);
+    if(b->memory && b->generation==gen && b->closing)freeBuffer(b);
+    IOLockUnlock(gMaliLock);
+    HakiosMaliReap();
+    return kIOReturnSuccess;
 }
 
 IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
 	IOLockLock(gMaliLock);
+    fClosing=true;
 	for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL) {
 			freeBuffer(&fBuffers[i]);
 		}
 	}
 	IOLockUnlock(gMaliLock);
+    HakiosMaliReap();
 	hakios_mali_forget(fOwner);
 	if (fSubmits != 0) {
 		IOLog("HakiosMali: a client goes after %u job chains, %u of them unfinished\n", fSubmits, fFailed);

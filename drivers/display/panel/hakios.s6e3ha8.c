@@ -1172,7 +1172,12 @@ static int p1277_panel_sysctl(__unused struct sysctl_oid *o,__unused void *a,__u
         if(__atomic_load_n(&p1277_panel_failed,__ATOMIC_ACQUIRE)){lck_mtx_unlock(panel_lock);return EIO;}
         fresh_disarm();
     }
+    if(p1279_panel){
+        if(v && !hakios_p12711_pilot_claim(2)){lck_mtx_unlock(panel_lock);return EBUSY;}
+        if(!v && __atomic_load_n(&p1277_panel_failed,__ATOMIC_ACQUIRE)){lck_mtx_unlock(panel_lock);return EIO;}
+    }
     __atomic_store_n(&p1277_panel_request,(uint32_t)v,__ATOMIC_RELEASE);
+    if(p1279_panel && !v)hakios_p12711_pilot_release(2);
     lck_mtx_unlock(panel_lock);return 0;
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1277_panel,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1277_panel_sysctl,"I","Rev7 persistent DCS sleep with fresh-frame wake");

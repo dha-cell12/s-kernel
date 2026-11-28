@@ -77,6 +77,8 @@ extern boolean_t pmap_valid_address(uint64_t addr);             /* memory the ke
 extern int hakios_mfc_carved(uint64_t phys);                    /* the video decoder's (hakios.exynos_mfc.c, mfc_zc; stubs.c) */
 extern int hakios_scanout_carved(uint64_t phys);                /* the DPU's pool (hakios.exynos_dpu.c; stubs.c) */
 extern void hakios_exynos_bus_busy(void);                      /* drivers/soc/exynos/hakios.exynos_acpm.c */
+extern void HakiosMaliReap(void);
+extern void HakiosMaliP12711Stats(char *out,size_t size);
 extern void HakiosMaliStart(void);                              /* drivers/gpu/mali/hakios.mali.cpp */
 extern uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;   /* hakios.mali.cpp */
 extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMaliMade[32];
@@ -298,6 +300,8 @@ static void g3d_lab_restore_after_job_error(void);
 #define MALI_IRQ_MISSES         64u             /* (jobs in a row done with no interrupt: poll again) */
 static uint32_t p1279_irq_auto,p1279_irq_state; /* 0 manual/off,1 probation,2 observed,3 retired */
 static uint64_t p1279_wait0,p1279_late0;
+static uint32_t p11_dma_uncertain,p11_hash_policy;
+static bool p11_profile;
 static uint32_t p1279_hash_mode; /* 0 legacy,2 full-range hash4 */
 static uint32_t mali_irq;                       /* boot-arg mali_irq=1 */
 static bool mali_irq_attached;
@@ -666,10 +670,10 @@ run_write_job(vm_offset_t page, uint64_t gpu, const char *what)
 	return ok;
 }
 
-static void
+static bool
 as0_update(uint64_t transtab, uint32_t transcfg)
 {
-	(void)wait_for(mali, AS0 + AS_STATUS, AS_ACTIVE, 0, AS_WAIT_US);   /* no command while one runs (panfrost) */
+	if(!wait_for(mali, AS0 + AS_STATUS, AS_ACTIVE, 0, AS_WAIT_US))return false;   /* no command while one runs (panfrost) */
 	wr(mali, AS0 + AS_TRANSTAB_LO, (uint32_t)transtab);
 	wr(mali, AS0 + AS_TRANSTAB_HI, (uint32_t)(transtab >> 32));
 	wr(mali, AS0 + AS_TRANSCFG_LO, transcfg);
@@ -677,7 +681,7 @@ as0_update(uint64_t transtab, uint32_t transcfg)
 	wr(mali, AS0 + AS_MEMATTR_LO, 0x88888888u);     /* every attribute: write-back, the GPU's own caches */
 	wr(mali, AS0 + AS_MEMATTR_HI, 0x88888888u);
 	wr(mali, AS0 + AS_COMMAND, 1);                  /* update */
-	(void)wait_for(mali, AS0 + AS_STATUS, AS_ACTIVE, 0, AS_WAIT_US);
+	return wait_for(mali, AS0 + AS_STATUS, AS_ACTIVE, 0, AS_WAIT_US);
 }
 
 /*
@@ -2224,6 +2228,36 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 	lck_mtx_unlock(&mali_job_lock);
 }
 
+/* BO disposal, unlike rollback of a never-submitted mapping, must retain
+ * the physical backing when a TLB update cannot be proved complete. */
+bool
+hakios_mali_unmap_checked(uint64_t gpu,uint64_t size)
+{
+    bool ok=false;
+    lck_mtx_lock(&mali_job_lock);
+    lck_mtx_lock(&mali_lock);
+    if(__atomic_load_n(&p11_dma_uncertain,__ATOMIC_ACQUIRE))goto out;
+    bool on=p1272_mmio_ok();
+    bool off=!g3d_awake && pmu && (rd(pmu,PMU_G3D_STATUS)&G3D_ON)==0;
+    if(!on && !off)goto out;
+    unmap_pages(gpu,size);
+    if(on && !as0_update(pt_transtab,pt_transcfg())){
+        __atomic_store_n(&p11_dma_uncertain,1,__ATOMIC_RELEASE);
+        g3d_lab_gpu_safe=false;
+        __atomic_store_n(&p1272_live,0,__ATOMIC_RELEASE);
+        g3d_lab_trip(4);
+        goto out;
+    }
+    for(int i=0;i<MALI_RECENT;i++)
+        if(mali_recent[i].address==gpu && mali_recent[i].size)mali_recent[i].freed=1;
+    (void)mali_va_free(&mali_va,gpu,size);
+    ok=true;
+out:
+    lck_mtx_unlock(&mali_lock);
+    lck_mtx_unlock(&mali_job_lock);
+    return ok;
+}
+
 /*
  * After entries change, the GPU's MMU must forget what it cached of the tables. The address space is updated as a whole,
  * since an UPDATE drops everything the MMU cached for it. A region lock with a table flush was not enough: a fragment
@@ -2350,18 +2384,26 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs)
             bool high=p1277_dvs_fallback_locked();
             lck_mtx_lock(&mali_lock);
             if(!high){
+                __atomic_store_n(&p11_dma_uncertain,1,__ATOMIC_RELEASE);
                 __atomic_store_n(&mali_irq_armed,0,__ATOMIC_RELEASE);
                 lck_mtx_unlock(&mali_lock);lck_mtx_unlock(&mali_job_lock);
                 return MALI_HUNG;
             }
         }
         if(!gpu_reset() || !gpu_cores_on(&which)){
+            __atomic_store_n(&p11_dma_uncertain,1,__ATOMIC_RELEASE);
             g3d_lab_gpu_safe=false;g3d_lab_trip(4);
             __atomic_store_n(&mali_irq_armed,0,__ATOMIC_RELEASE);
             lck_mtx_unlock(&mali_lock);lck_mtx_unlock(&mali_job_lock);
             return MALI_HUNG;
         }
-		as0_update(pt_transtab, pt_transcfg());
+        if(!as0_update(pt_transtab,pt_transcfg())){
+            __atomic_store_n(&p11_dma_uncertain,1,__ATOMIC_RELEASE);
+            g3d_lab_gpu_safe=false;g3d_lab_trip(4);
+            __atomic_store_n(&mali_irq_armed,0,__ATOMIC_RELEASE);
+            lck_mtx_unlock(&mali_lock);lck_mtx_unlock(&mali_job_lock);
+            return MALI_HUNG;
+        }
         __atomic_store_n(&p1272_live,1,__ATOMIC_RELEASE);
         if(mali_irq)(void)mali_irq_arm();
 		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
@@ -3486,8 +3528,16 @@ p1277_gpu_dvs_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int
     if(!p1277_gpu_dvs || !hakios_mali_ready())return ENODEV;
     if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;
     if(!v){
-        if(!p1277_dvs_live){lck_mtx_unlock(&mali_job_lock);return 0;}
+        if(!p1277_dvs_live){
+            if(p11_profile && __atomic_load_n(&hakios_p12711_pilot_owner,__ATOMIC_ACQUIRE)==1){
+                uint8_t actual=0;
+                if(!p1272_power_present() || !rail_read("Rev11 pilot restore",&actual) || actual!=B6OUT_950MV){lck_mtx_unlock(&mali_job_lock);return EBUSY;}
+                hakios_p12711_pilot_release(1);
+            }
+            lck_mtx_unlock(&mali_job_lock);return 0;
+        }
         if(!g3d_awake && pmu && (rd(pmu,PMU_G3D_STATUS)&G3D_ON)==0){
+            if(p11_profile){lck_mtx_unlock(&mali_job_lock);return EBUSY;} /* wake to verify rail restoration */
             p1277_dvs_live=0;gov_dvs=false;
             lck_mtx_unlock(&mali_job_lock);return 0;
         }
@@ -3497,6 +3547,7 @@ p1277_gpu_dvs_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int
         }
         rail_changed=true;p1277_dvs_last_vsel=B6OUT_950MV;
         p1277_dvs_live=0;gov_dvs=false;
+        if(p11_profile)hakios_p12711_pilot_release(1);
         lck_mtx_unlock(&mali_job_lock);return 0;
     }
     if(p1277_dvs_live){lck_mtx_unlock(&mali_job_lock);return 0;}
@@ -3512,6 +3563,7 @@ p1277_gpu_dvs_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int
     }
     gov_level=gov_level_now();
     if(gov_level>=GOV_LEVELS){lck_mtx_unlock(&mali_job_lock);return EIO;}
+    if(p11_profile && !hakios_p12711_pilot_claim(1)){lck_mtx_unlock(&mali_job_lock);return EBUSY;}
     p1277_dvs_live=1;gov_dvs=true;rail_changed=true;
     if(!rail_set(gov_vsel(gov_level))){
         (void)p1277_dvs_fallback_locked();lck_mtx_unlock(&mali_job_lock);return EIO;
@@ -3593,6 +3645,38 @@ static int p1279_hash_mode_sysctl(__unused struct sysctl_oid *o,__unused void *a
     __atomic_store_n(&p1279_hash_mode,(uint32_t)v,__ATOMIC_RELEASE);return 0;
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p1279_hash_mode,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p1279_hash_mode_sysctl,"I","Rev9 independent hash4 mode 0 legacy 2 fast, context-local verified fallback");
+static int p12711_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=11;return SYSCTL_OUT(req,&v,sizeof(v));
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_revision_sysctl,"I","Rev11 revision");
+static int p12711_hash_policy_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=(int)__atomic_load_n(&p11_hash_policy,__ATOMIC_ACQUIRE);
+    int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);
+    if(e || !req->newptr)return e;
+    if(v<0 || v>2)return EINVAL;
+    if(v && !p11_profile)return EPERM;
+    __atomic_store_n(&p11_hash_policy,(uint32_t)v,__ATOMIC_RELEASE);return 0;
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_hash_policy,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_hash_policy_sysctl,"I","0 legacy, 1 exact copied snapshot, 2 experimental adaptive");
+static int p12711_ro_import_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=0;int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);
+    if(e || !req->newptr)return e;
+    /* Existing wrapped descriptors do not prove exclusive backing/immutable
+     * ownership. No new GPU mapping is admitted in this candidate. */
+    return v==0?0:(v==1?ENOTSUP:EINVAL);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_ro_import,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_ro_import_sysctl,"I","Wrapped RO import closed until backing capability proved");
+static int p12711_pilot_owner_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=(int)__atomic_load_n(&hakios_p12711_pilot_owner,__ATOMIC_ACQUIRE);return SYSCTL_OUT(req,&v,sizeof(v));
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_pilot_owner,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_pilot_owner_sysctl,"I","0 none 1 DVS 2 panel");
+static int p12711_ro_stats_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[480],stats[400];
+    HakiosMaliP12711Stats(stats,sizeof(stats));
+    snprintf(out,sizeof(out),"%s dma_uncertain=%u",stats,__atomic_load_n(&p11_dma_uncertain,__ATOMIC_ACQUIRE));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_ro_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_ro_stats_sysctl,"A","Wrapped backing and deferred reclaim evidence");
 static int p1279_irq_state_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(reached<STEPS || !lck_mtx_try_lock(&mali_job_lock))return EBUSY;
     int v=(int)p1279_irq_state;lck_mtx_unlock(&mali_job_lock);return SYSCTL_OUT(req,&v,sizeof(v));
@@ -3786,6 +3870,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_unlock(&mali_queue_lock);
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
+		HakiosMaliReap(); /* after releasing queue and job locks */
 		gov_window(ended, ended - job_began);
 	}
 }
@@ -3882,6 +3967,13 @@ hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 	done = mali_done_seq >= seq;
 	lck_mtx_unlock(&mali_queue_lock);
 	return done;
+}
+
+bool
+hakios_mali_reclaim_safe(uint64_t seq)
+{
+    return !__atomic_load_n(&p11_dma_uncertain,__ATOMIC_ACQUIRE) &&
+        (!seq || hakios_mali_wait(seq,0));
 }
 
 /* Runs the steps, then reports once a minute what the GPU has done. */
@@ -4024,6 +4116,7 @@ hakios_mali_init(void)
         PE_parse_boot_argn("p1278",&rev8,sizeof(rev8)) && rev8==1 &&
         PE_parse_boot_argn("p1277",&rev7,sizeof(rev7)) && rev7==1){
         p1279_hash_mode=2;
+        p11_profile=true;p11_hash_policy=1;
         p1279_irq_auto=1;p1279_irq_state=1;mali_irq=1;
         p1279_wait0=mali_irq_waits;p1279_late0=mali_irq_late;
     }

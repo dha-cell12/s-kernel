@@ -19,6 +19,8 @@
  * there is one GPU and one connection to it in a process.
  */
 #include <errno.h>
+#include <stdio.h>
+#include <sys/sysctl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <sys/time.h>
@@ -136,6 +138,8 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	return dup(connection_fd);
 }
 
+static __thread uint32_t p11_raw_ioreturn;
+static unsigned p11_describe_reports;
 static int
 call(unsigned number, void *data, size_t size)
 {
@@ -146,6 +150,7 @@ call(unsigned number, void *data, size_t size)
 		return noop_call(number, data, size);
 	}
 	result = IOConnectCallStructMethod(connection, number, data, size, data, &returned);
+	p11_raw_ioreturn=(uint32_t)result;
 
 	switch (result) {
 	case 0:
@@ -386,9 +391,15 @@ hakios_drm_surface(int fd, struct hakios_drm_surface *surface)
 	int error;
 
 	(void)fd;
+    uint32_t sid=surface->surface;
 	surface->handle = HAKIOS_GPU_DESCRIBE;
 	error = call(HAKIOS_GPU_SURFACE, surface, sizeof(*surface));
 	if (error != 0) {
+        if(opened==PANFROST && !hakios_drm_noop() && __atomic_fetch_add(&p11_describe_reports,1,__ATOMIC_RELAXED)<32){
+            char msg[128];
+            snprintf(msg,sizeof(msg),"p12711-describe: id=%u errno=%d raw=%08x selector=7e",sid,error,p11_raw_ioreturn);
+            (void)sysctlbyname("kern.hakios.say",NULL,NULL,msg,strlen(msg)+1);
+        }
 		errno = error;
 		return -1;
 	}

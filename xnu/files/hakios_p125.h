@@ -97,6 +97,15 @@ extern uint32_t hakios_p1273_gate_watch;
 extern uint64_t hakios_p1273_events[2][P1273_EVENT_COUNT];
 extern uint64_t hakios_p1273_last_stop_lease,hakios_p1273_fault_seq,hakios_p127543_stop_at;
 extern uint32_t hakios_p1273_last_stop_reason, hakios_p12710_last_stop_subreason;
+/* Rev11: shared hardware pilot owner, 0 none, 1 DVS, 2 panel. */
+extern uint32_t hakios_p12711_pilot_owner;
+static inline bool hakios_p12711_pilot_claim(uint32_t owner){
+    uint32_t expected=0;
+    return __atomic_compare_exchange_n(&hakios_p12711_pilot_owner,&expected,owner,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) || expected==owner;
+}
+static inline void hakios_p12711_pilot_release(uint32_t owner){
+    (void)__atomic_compare_exchange_n(&hakios_p12711_pilot_owner,&owner,0,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+}
 #define P127_FG_SLOTS 64u
 struct p127_fg_row {uint64_t seq,ticks; int32_t ua,avg_ua; uint32_t uv,external,charger,qh;};
 extern struct p127_fg_row hakios_p127_fg_rows[P127_FG_SLOTS];
