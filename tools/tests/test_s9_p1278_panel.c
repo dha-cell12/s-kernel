@@ -54,6 +54,9 @@ static void actual_test(void){
     puts("P1278.1 actual 060150 dual encoder snapshot and refusal bitmask PASS");
 }
 static void active_test(void){
+    assert(p12712_tail_reason(true,2,70,150,true,true,true)==124u);
+    assert(p12712_tail_reason(false,4,0,0,false,false,false)==3u);
+    assert(!p12712_tail_reason(true,2,30,60,false,false,false));
     assert(p12781_tail_target(1248000,false,true,2,30,60,false,false,false)==1053000);
     assert(p12781_tail_target(1469000,true,true,2,30,60,false,false,false)==1261000);
     assert(p12781_tail_target(949000,false,true,2,30,60,false,false,false)==949000);

@@ -292,7 +292,7 @@ static uint64_t ufs_write_first = UFS_WRITE_FIRST;     /* its first block a writ
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
-static uint32_t p124_native_inflight;
+static uint32_t p124_native_inflight,p12_read_inflight,p12_write_inflight;
 static uint64_t p124_read_ticks,p124_write_ticks,p124_read_n,p124_write_n;
 
 /* /dev/ufs_darwin_data: the minor number past every partition's, and the block size it is counted in */
@@ -321,6 +321,8 @@ hakios_p124_ufs_safe(void)
 }
 bool hakios_p124_ufs_busy(void);
 bool hakios_p124_ufs_busy(void) { return ufs_write_busy || __atomic_load_n(&p124_native_inflight,__ATOMIC_ACQUIRE)!=0; }
+unsigned hakios_p12712_ufs_state(void);
+unsigned hakios_p12712_ufs_state(void){return (__atomic_load_n(&p12_read_inflight,__ATOMIC_ACQUIRE)?1u:0u)|(__atomic_load_n(&p12_write_inflight,__ATOMIC_ACQUIRE)?2u:0u)|(ufs_write_busy?4u:0u)|(__atomic_load_n(&p124_native_inflight,__ATOMIC_ACQUIRE)?8u:0u);}
 static int
 p1231_ufs_stats_sysctl(__unused struct sysctl_oid *oidp,
     __unused void *arg1,__unused int arg2,struct sysctl_req *req)
@@ -738,12 +740,14 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	}
 	if (ufs_nufs_on) {
 		/* ufs=3: this kernel's own driver has the controller; the loader is not asked while it does */
+		__atomic_fetch_add(&p12_read_inflight,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p124_native_inflight,1,__ATOMIC_ACQ_REL);
 		uint64_t began=mach_absolute_time();
 		int error = ufs_lun[part] == 0xff ? ENXIO : ufs_read_native(part, offset, dst, len);
 		__atomic_fetch_add(&p124_read_ticks,mach_absolute_time()-began,__ATOMIC_RELAXED);
 		__atomic_fetch_add(&p124_read_n,1,__ATOMIC_RELAXED);
 		__atomic_fetch_sub(&p124_native_inflight,1,__ATOMIC_RELEASE);
+		__atomic_fetch_sub(&p12_read_inflight,1,__ATOMIC_RELEASE);
 
 		if (error == 0) {
 			os_atomic_inc(&nufs_sum.reads_native, relaxed);
@@ -820,12 +824,14 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 	lck_mtx_lock(&ufs_write_mtx);
 	if (ufs_nufs_on) {
 		/* ufs=3: through this kernel's own driver, into USERDATA's window only; never the loader's way as well */
+		__atomic_fetch_add(&p12_write_inflight,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p124_native_inflight,1,__ATOMIC_ACQ_REL);
 		uint64_t began=mach_absolute_time();
 		error = ufs_nufs_write(part, offset, src, len);
 		__atomic_fetch_add(&p124_write_ticks,mach_absolute_time()-began,__ATOMIC_RELAXED);
 		__atomic_fetch_add(&p124_write_n,1,__ATOMIC_RELAXED);
 		__atomic_fetch_sub(&p124_native_inflight,1,__ATOMIC_RELEASE);
+		__atomic_fetch_sub(&p12_write_inflight,1,__ATOMIC_RELEASE);
 		lck_mtx_unlock(&ufs_write_mtx);
 		return error;
 	}

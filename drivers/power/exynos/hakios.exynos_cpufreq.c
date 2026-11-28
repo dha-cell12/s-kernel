@@ -303,13 +303,18 @@ static void p1277_admission_exit(bool *held){if(*held)lck_mtx_unlock(&p1277_admi
 static uint64_t p1277_short_boost,p1277_short_burst;
 static bool p12781_profile,p1279_profile;
 static uint64_t p12781_tail_hits,p12781_tail_bypass;
+static uint64_t p12_tail_reason[2][7],p12_tail_decisions[2];
+static uint32_t p12_big_touch,p12_big_frame;
 static bool p1277_active_now(void){
     return __atomic_load_n(&p1277_active_enabled,__ATOMIC_ACQUIRE)!=0;
 }
 static uint64_t p1277_boost_span(void){return p1277_active_now()?p1277_short_boost:boost_span;}
 static uint64_t p1277_burst_span(void){return p1277_active_now()?p1277_short_burst:burst_span;}
 static uint32_t p1277_touch_floor(struct cluster *c,uint32_t stock){
-    return p1277_active_now() && c==&clusters[0]?MIN(stock,1456000u):stock;
+    if(!p1277_active_now())return stock;
+    if(c==&clusters[0])return MIN(stock,1456000u);
+    if(gov_policy==2 && __atomic_load_n(&p12_big_touch,__ATOMIC_ACQUIRE))return MIN(stock,1261000u);
+    return stock;
 }
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
 static struct scion_park park;
@@ -1276,16 +1281,22 @@ boost_floor(struct cluster *c, uint64_t now)
 			khz = c == &clusters[1] && gov_policy == 4 && pace.floor != 0 ? pace.floor : p1277_touch_floor(c,c->scion_touch);
             if(p12781_profile && p1277_active_now() && gov_policy==2){
                 uint32_t before=khz;
-                khz=p12781_tail_target(khz,c==&clusters[1],true,gov_policy,c->load,
-                    clusters[0].sum_now+clusters[1].sum_now,
-                    __atomic_load_n(&fingers,__ATOMIC_ACQUIRE)!=0,frames_moving(now),
-                    now<__atomic_load_n(&p12_late_until,__ATOMIC_ACQUIRE));
+                bool held=__atomic_load_n(&fingers,__ATOMIC_ACQUIRE)!=0,moving=frames_moving(now),late=now<__atomic_load_n(&p12_late_until,__ATOMIC_ACQUIRE);
+                unsigned sum=clusters[0].sum_now+clusters[1].sum_now,idx=c==&clusters[1]?1u:0u;
+                unsigned reason=p12712_tail_reason(true,gov_policy,c->load,sum,held,moving,late);
+                if(before>(idx?1261000u:1053000u)){
+                    __atomic_fetch_add(&p12_tail_decisions[idx],1,__ATOMIC_RELAXED);
+                    for(unsigned i=0;i<7;i++)if(reason&(1u<<i))__atomic_fetch_add(&p12_tail_reason[idx][i],1,__ATOMIC_RELAXED);
+                }
+                khz=p12781_tail_target(khz,idx!=0,true,gov_policy,c->load,sum,held,moving,late);
                 if(khz<before)__atomic_fetch_add(&p12781_tail_hits,1,__ATOMIC_RELAXED);
                 else if(before>(c==&clusters[1]?1261000u:1053000u))__atomic_fetch_add(&p12781_tail_bypass,1,__ATOMIC_RELAXED);
             }
 		}
 		if (frames_moving(now)) {
-			khz = MAX(khz, c->frame_khz);
+            uint32_t frame=c->frame_khz;
+            if(c==&clusters[1] && gov_policy==2 && p1277_active_now() && __atomic_load_n(&p12_big_frame,__ATOMIC_ACQUIRE))frame=MIN(frame,1066000u);
+			khz = MAX(khz, frame);
 		}
 		if(limited && khz){
 			uint32_t lower=s9_p124_boost_request(trial,khz,c==&clusters[1],0,frames_moving(now));

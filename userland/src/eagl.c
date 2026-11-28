@@ -265,7 +265,7 @@ struct image {
     unsigned p12710_hash_n;
     uint8_t *p11_shadow;
     size_t p11_shadow_bytes;
-    bool p11_shadow_valid,p11_force_refresh,p11_hash_pending_upload;
+    bool p11_shadow_valid,p11_force_refresh,p11_hash_pending_upload,p12_upload_ok;
     struct s9_p11_history p11_history;
 	unsigned unchanged;             /* ... and how many looks in a row found it the same (surface_changed()) */
 	GLenum to, internal, format, type;
@@ -365,7 +365,8 @@ struct eagl {
 	struct s9_p122_frame_window p122_window;
     struct s9_p1279_gl p1279;
     uint64_t p11_poll_us;
-    unsigned p11_mode;
+    unsigned p11_mode,p12_epoch;
+    GLenum p12_saved_error;
     uint64_t p1279_delete_seen,p1279_cpu_wall_start,p1279_cpu_thread;
     bool p1279_sample;
     unsigned p1279_native_unit;
@@ -826,19 +827,21 @@ static void p11_shadow_release(struct image *image){
 static void p11_policy_poll(struct eagl *e){
     if(!p1279_gl_on)return;
     uint64_t now=now_us();
-    if(e->p11_poll_us && now>=e->p11_poll_us && now-e->p11_poll_us<250000u)return;
+    bool retired=__atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE)!=0;
+    if(!(retired && e->p11_mode==2) && e->p11_poll_us && now>=e->p11_poll_us && now-e->p11_poll_us<250000u)return;
     e->p11_poll_us=now;
     int mode=0;size_t n=sizeof(mode);
     if(sysctlbyname("kern.hakios.p12711_hash_policy",&mode,&n,NULL,0)!=0 ||
        n!=sizeof(mode) || mode<0 || mode>2)mode=0;
-    if(mode==2 && __atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE))mode=1;
+    if(mode==2 && __atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE))mode=0;
     if(e->p11_mode==(unsigned)mode)return;
-    e->p11_mode=(unsigned)mode;
+    e->p11_mode=(unsigned)mode;e->p12_epoch++;e->p1279.p12_switches++;
     for(unsigned i=0;i<e->image_count;i++){
         struct image *im=&e->images[i];
         s9_p11_reset(&im->p11_history);
         im->unchanged=0;
-        if(!mode && im->p11_shadow){p11_shadow_release(im);im->p11_force_refresh=true;im->looked=0;}
+        if(im->p11_shadow)p11_shadow_release(im);
+        if(!im->target && !im->shared){im->p11_force_refresh=true;im->p12_upload_ok=false;im->looked=0;}
     }
     say("p12711-hash-policy: ctx=%p mode=%u retired=%u\n",(void*)e,e->p11_mode,
         __atomic_load_n(&p11_sampling_retired,__ATOMIC_RELAXED));
@@ -858,7 +861,7 @@ static bool p11_eligible(struct eagl *e,struct image *image,uint64_t *span){
  * client pages become GPU-accessible, and no extra full hash is made. */
 static uint8_t *p11_shadow_capture(struct eagl *e,struct image *image,uint8_t *base){
     uint64_t span=0;
-    if(!base || !p11_eligible(e,image,&span)){
+    if(!base || e->p11_mode!=1 || !p11_eligible(e,image,&span)){
         if(image->p11_shadow){p11_shadow_release(image);image->p11_force_refresh=true;}
         return base;
     }
@@ -1244,16 +1247,28 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
     uint64_t p11_span=0;
-    bool p11_exact=!p0_force_dirty && hash4 && image->p11_shadow_valid &&
+    bool p11_exact=e->p11_mode==1 && !p0_force_dirty && hash4 && image->p11_shadow_valid &&
         p11_eligible(e,image,&p11_span) && p11_span==size && image->p11_shadow_bytes==size;
     uint32_t p11_seed=p11_exact?IOSurfaceGetSeed(surface):0;
     if(p11_exact && p11_seed!=image->seed){
         p11_exact=false;p0_force_dirty=true;image->p11_force_refresh=true;
         s9_p11_reset(&image->p11_history);
     }
-    /* Mode 1 replaces only checks the legacy path would actually make.
-     * Mode 2 is a separate opt-in experiment with a wall-time deadline. */
-	if (!p0_force_dirty && still_seldom && !(p11_exact && e->p11_mode==2) &&
+    /* Rev12 mode 2 adds skips to the legacy schedule, without a shadow.
+     * A pending extra skip is audited on next access at its deadline. */
+    bool p12_candidate=e->p11_mode==2 && image->p12_upload_ok && hash4 && still_seldom &&
+        !__atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE) &&
+        p11_eligible(e,image,&p11_span) && p11_span==size;
+    uint32_t p12_seed=p12_candidate?IOSurfaceGetSeed(surface):0;
+    if(!p12_candidate || p0_force_dirty || image->p12710_baseline_stale || p12_seed!=image->seed){
+        s9_p11_reset(&image->p11_history);
+        if(p12_candidate && p12_seed!=image->seed)p0_force_dirty=true;
+    }
+    uint64_t p12_now=p12_candidate?now_us():0;
+    bool p12_audit=p12_candidate && image->p11_history.skipped &&
+        (p12_now<image->p11_history.checked_us || p12_now-image->p11_history.checked_us>=S9_P11_DEADLINE_US);
+
+	if (!p0_force_dirty && still_seldom && !p12_audit &&
         image->unchanged >= STILL_LOOKS && (e->frames + IOSurfaceGetID(surface)) % STILL_EVERY != 0) {
 		if (__atomic_load_n(&p611_mode_cached,__ATOMIC_RELAXED))
 			s9_p611_skip(&e->p611,4);
@@ -1264,6 +1279,12 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
     image->looked = e->frames + 1;
+    if(p12_candidate && !p0_force_dirty && !image->p12710_baseline_stale &&
+       p12_seed==image->seed && s9_p11_skip(&image->p11_history,2,1,image->looked,p12_now)){
+        image->p11_history.skipped++;
+        e->p1279.p11_skips++;e->p1279.p11_skip_bytes+=size;
+        return false;
+    }
     if(p11_exact){
         uint64_t now=now_us();
         unsigned mode=__atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE)?1u:e->p11_mode;
@@ -1344,6 +1365,18 @@ surface_changed(struct eagl *e, struct image *image)
 		}
 	}
 	uint64_t elapsed_hash_us = (hash_sample || p611_sample || p1279_gl_on) ? now_us()-hash_began : 0;
+    if(p12_candidate){
+        bool same=sum==image->sum && !p0_force_dirty && !image->p12710_baseline_stale &&
+            IOSurfaceGetSeed(surface)==p12_seed && p12_seed==image->seed;
+        e->p1279.p12_checks++;
+        if(s9_p11_observe(&image->p11_history,image->looked,p12_now,same)){
+            e->p1279.p11_audit_dirty++;
+            __atomic_store_n(&p11_sampling_retired,1,__ATOMIC_RELEASE);
+            p0_force_dirty=true;image->p11_force_refresh=true;
+            say("p12712-freshness-retire: id=%u dirty_after_skip=1\n",IOSurfaceGetID(surface));
+        }
+        if(!same)s9_p11_reset(&image->p11_history);
+    }
     if(p1279_gl_on){
         s9_p1279_hash(&e->p1279,hash_bytes,elapsed_hash_us,sum==image->sum && !p0_force_dirty);
         image->p12710_hash_bytes+=hash_bytes;image->p12710_hash_us+=elapsed_hash_us;image->p12710_hash_n++;
@@ -1412,7 +1445,8 @@ surface_to_texture(struct eagl *e, struct image *image)
 	 */
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, &seed) != 0) {
 		say("hakios-gl: an IOSurface cannot be locked\n");
-        image->p11_hash_pending_upload=false;
+        image->p11_hash_pending_upload=false;image->p11_force_refresh=true;image->p12_upload_ok=false;
+        s9_p11_reset(&image->p11_history);
 		return;
 	}
 	if(p1279_gl_on)e->p1279.lock_us+=now_us()-p9at;
@@ -1439,6 +1473,10 @@ surface_to_texture(struct eagl *e, struct image *image)
 		base = flipped;
 	}
     if(p1279_gl_on)e->p1279.convert_us+=now_us()-p9at;
+    uint64_t upload_span=0;
+    bool adaptive_upload=e->p11_mode==2 && base && !planar && !flipped && p11_eligible(e,image,&upload_span);
+    GLint unpack_buffer=0;
+    if(adaptive_upload)glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &unpack_buffer);
     if(!planar && !flipped)base=p11_shadow_capture(e,image,base);
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
@@ -1448,6 +1486,18 @@ surface_to_texture(struct eagl *e, struct image *image)
 	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
 	    image->format, image->type, base);
     if(p1279_gl_on){e->p1279.teximage_us+=now_us()-p9at;e->p1279.upload_n++;e->p1279.upload_bytes+=row*(size_t)image->height;}
+    s9_p11_reset(&image->p11_history);
+    image->p12_upload_ok=false;
+    if(adaptive_upload){
+        GLenum err=glGetError(); /* preserve one observed GL error for the caller */
+        if(err && !e->p12_saved_error)e->p12_saved_error=err;
+        if(err || unpack_buffer){
+            __atomic_store_n(&p11_sampling_retired,1,__ATOMIC_RELEASE);
+            e->p1279.p12_upload_denied++;
+            image->p11_force_refresh=true;image->p11_hash_pending_upload=false;
+            say("p12712-upload-denied: id=%u error=%x pbo=%d\n",IOSurfaceGetID(surface),err,unpack_buffer);
+        }else image->p12_upload_ok=IOSurfaceGetSeed(surface)==seed;
+    }
     image->p11_shadow_valid=image->p11_shadow && base==image->p11_shadow;
     if(image->p11_shadow_valid || image->p11_hash_pending_upload)image->p11_force_refresh=false;
     image->p11_hash_pending_upload=false;
@@ -2523,6 +2573,7 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                     p->p11_skips,(unsigned long long)p->p11_skip_bytes,p->p11_audit_dirty,p->p11_budget_denied,
                     (unsigned long long)__atomic_load_n(&p11_shadow_used,__ATOMIC_RELAXED),
                     __atomic_load_n(&p11_sampling_retired,__ATOMIC_RELAXED));
+                say("p12712-adaptive: ctx=%p mode=%u epoch=%u switches=%u checks=%u extra_skips=%u logical_skip_bytes=%llu audit_dirty=%u upload_denied=%u retired=%u\n",(void*)e,e->p11_mode,e->p12_epoch,p->p12_switches,p->p12_checks,p->p11_skips,(unsigned long long)p->p11_skip_bytes,p->p11_audit_dirty,p->p12_upload_denied,__atomic_load_n(&p11_sampling_retired,__ATOMIC_RELAXED));
                 for(unsigned k=0;k<4;k++)say("p12710-seed-cost: ctx=%p group=%u bytes=%llu us=%llu\n",(void*)e,k,(unsigned long long)p->seed_hash_bytes[k],(unsigned long long)p->seed_hash_us[k]);
                 for(unsigned k=0;k<8;k++)if(p->import_stage_n[k])say("p12710-import-stage: ctx=%p stage=%u count=%u\n",(void*)e,k,p->import_stage_n[k]);
                 /* Report up to four largest surviving copied textures per window; no per-bind logs or allocations. */
@@ -4924,6 +4975,17 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	}
 	glDeleteTextures(n, textures);
 	EAGL_LEAVE(e, 0x1e0);
+}
+
+static GLenum
+my_glGetError(void *context)
+{
+    struct eagl *e=context;
+    EAGL_ENTER(e,0x338);
+    GLenum err=e->p12_saved_error;
+    if(err)e->p12_saved_error=0;else err=glGetError();
+    EAGL_LEAVE(e,0x338);
+    return err;
 }
 
 static const GLubyte *

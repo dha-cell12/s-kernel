@@ -252,12 +252,15 @@ void hakios_p1273_event(unsigned event,uint64_t count)
     unsigned active=hakios_p127_mode()==watch?0:1;
     __atomic_fetch_add(&hakios_p1273_events[active][event],count,__ATOMIC_RELAXED);
 }
+extern unsigned hakios_p12712_ufs_state(void);
+uint32_t hakios_p12712_last_ufs_state;
 static void p127_stop_publish(uint64_t v,unsigned reason,unsigned subreason)
 {
     if(v){
         __atomic_store_n(&hakios_p127_reason,reason,__ATOMIC_RELEASE);
         __atomic_store_n(&hakios_p1273_last_stop_reason,reason,__ATOMIC_RELAXED);
         __atomic_store_n(&hakios_p12710_last_stop_subreason,subreason,__ATOMIC_RELAXED);
+        __atomic_store_n(&hakios_p12712_last_ufs_state,reason==8 && (subreason&1u)?hakios_p12712_ufs_state():0,__ATOMIC_RELAXED);
         __atomic_store_n(&hakios_p127543_stop_at,mach_absolute_time(),__ATOMIC_RELAXED);
         __atomic_store_n(&hakios_p1273_last_stop_lease,v,__ATOMIC_RELEASE);
         /* Policy removal must wake even after mode becomes zero. */

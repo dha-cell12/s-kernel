@@ -1,0 +1,15 @@
+const fs=require('fs'),path=require('path'),assert=require('assert');
+const read=p=>fs.readFileSync(path.join(__dirname,'../..',p),'utf8');
+const e=read('userland/src/eagl.c'),g=read('drivers/gpu/mali/hakios.mali.c'),c=read('drivers/gpu/mali/hakios.mali.cpp'),i=read('drivers/power/exynos/hakios.p1277_idle.h'),cpu=read('drivers/power/exynos/hakios.exynos_cpufreq.c'),s=read('drivers/input/ssp/hakios.ssp.c'),w=read('drivers/wifi/lx/hakios.lx.c'),v=read('userland/src/var_sync.c');
+for(const x of ['p11_hash_policy=0','p12712_revision','p12712_dvs_floor','p12_dvs_floor_uv=850000u','v!=850 && v!=800','g3d_lab_wake_count-p12_dvs_wake0>=3u','p12_floor_policy || __atomic_load_n(&p11_dma_uncertain','v==0?0:(v==1?ENOTSUP:EINVAL)'])assert(g.includes(x),x);
+let wake=g.slice(g.indexOf('static bool\ng3d_power_on('),g.indexOf('static bool\ng3d_power_on(')+6500);
+assert(wake.indexOf('if(!as_ok)')>0 && wake.indexOf('if(!as_ok)')<wake.indexOf('if (!gov_rebase())'));
+for(const x of ['e->p11_mode!=1','image->p12_upload_ok','p12_audit','p12712-adaptive:','p12712-freshness-retire:','my_glGetError(void *context)','p12_saved_error','p12_switches'])assert(e.includes(x),x);
+for(const x of ['p12712_backing','P12_BACKING_PAGE(0)','p12712_gpu_stats'])assert(g.includes(x),x);
+assert(c.includes('__atomic_store_n(&r.ready,1u,__ATOMIC_RELEASE)') && c.includes('ro_live=0'));
+for(const x of ['p12712_idle_stats','p12712_var_sync','p12712_big_touch','p12712_big_frame','p12712_mfc','hakios_p127545_mfc_probe()','p12712-idle-stop:'])assert(i.includes(x),x);
+assert(cpu.includes('p12712_tail_reason(true') && cpu.includes('p12_tail_reason[idx][i]'));
+assert(v.includes('sync();') && v.includes('F_FULLFSYNC') && v.includes('elapsed<(unsigned)policy'));
+assert(s.includes('!q_readers && !gnss_readers') && s.includes('const uint8_t ids[2]={SSP_GYRO,SSP_MAG}') && s.includes('p12_shub_restore_attempts[i]>=3'));
+assert(w.includes('p12712_wifi_stats') && w.includes('hakios_display_requested_on()==0') && w.includes('__atomic_store_n(&p12_wifi_fault,1'));
+console.log('Rev12 guarded source contracts PASS (not native compile or hardware qualification)');

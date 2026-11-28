@@ -1709,6 +1709,9 @@ struct hakios_sensor_rate {             /* one write() record; the same in userl
 #define RATE_MS_LEAST           5
 #define RATE_MS_MOST            1000
 
+extern int hakios_display_requested_on(void);
+static uint32_t p12_shub_request,p12_shub_fault,p12_shub_active,p12_shub_changes,p12_shub_restores;
+static uint32_t p12_shub_saved[2],p12_shub_restore_attempts[2];
 static uint32_t rate_ms[SSP_SENSORS];           /* 0 = off, HAKIOS_SENSOR_RATE_BOOT = the boot's; under shub_lock */
 static volatile uint64_t rate_pending;          /* the sensors whose rate_ms run() has still to carry out */
 static bool rates_made;
@@ -1905,6 +1908,17 @@ make_device(void)
  */
 static int selfread_ask;        /* seconds asked for (the boot-arg's, then the sysctl's) */
 SYSCTL_DECL(_kern_hakios);
+static int p12712_shub_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=(int)__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE);int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
+    if(v<0 || v>1)return EINVAL;if(v && __atomic_load_n(&p12_shub_fault,__ATOMIC_ACQUIRE))return EIO;
+    __atomic_store_n(&p12_shub_request,(uint32_t)v,__ATOMIC_RELEASE);return 0;
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_shub,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_shub_sysctl,"I","Rev12 unused boot gyro/mag throttle while OFF, preserve active readers");
+static int p12712_shub_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[160];snprintf(out,sizeof(out),"version=1 request=%u active_mask=%u fault=%u changes=%u restores=%u",__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_shub_active,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_shub_fault,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_shub_changes,__ATOMIC_RELAXED),__atomic_load_n(&p12_shub_restores,__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_shub_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_shub_stats,"A","Rev12 throttle and restore witness");
 static int
 p127_shub_sysctl(__unused struct sysctl_oid *oidp,__unused void *arg1,__unused int arg2,struct sysctl_req *req)
 {
@@ -2362,6 +2376,35 @@ p126_shub_interval(bool (*done)(void))
     return idle_us;
 }
 
+/* Worker only, no direct bus changes and no throttle of accel/proximity.
+ * Boot streams only, no sensor/GNSS reader, restore before processing requests. */
+static void p12_shub_step(void){
+    lck_mtx_lock(&shub_lock);
+    bool quiet=__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p12_shub_fault,__ATOMIC_ACQUIRE) &&
+        hakios_display_requested_on()==0 && !q_readers && !gnss_readers && !gnss_req_busy && !gnss_req_pending &&
+        !rate_pending && !console_cmd_pending && !(console_want_on|console_want_off);
+    bool boot[2]={!rates_made || rate_ms[SSP_GYRO]==HAKIOS_SENSOR_RATE_BOOT,!rates_made || rate_ms[SSP_MAG]==HAKIOS_SENSOR_RATE_BOOT};
+    lck_mtx_unlock(&shub_lock);
+    const uint8_t ids[2]={SSP_GYRO,SSP_MAG};
+    for(unsigned i=0;i<2;i++){
+        uint8_t id=ids[i];uint32_t old=__atomic_load_n(&p127_shub_rate[id],__ATOMIC_RELAXED);
+        if(p12_shub_saved[i]){
+            if(quiet && boot[i])continue;
+            if(p12_shub_restore_attempts[i]>=3)continue;
+            uint8_t b[10]={id};shub_put32(b+1,p12_shub_saved[i]);
+            if(ssp_cmd(SSP_CHANGE_DELAY,SSP_AP2HUB_WRITE,0,b,sizeof(b))){
+                __atomic_store_n(&p127_shub_rate[id],p12_shub_saved[i],__ATOMIC_RELAXED);p12_shub_saved[i]=0;p12_shub_restore_attempts[i]=0;
+                __atomic_fetch_and(&p12_shub_active,~(1u<<i),__ATOMIC_RELEASE);__atomic_fetch_add(&p12_shub_restores,1u,__ATOMIC_RELAXED);
+            }else{p12_shub_restore_attempts[i]++;__atomic_store_n(&p12_shub_fault,1,__ATOMIC_RELEASE);__atomic_store_n(&p12_shub_request,0,__ATOMIC_RELEASE);}
+        }else if(quiet && boot[i] && (ssp.enabled&(1ull<<id)) && old && old<200){
+            uint8_t b[10]={id};shub_put32(b+1,200);
+            p12_shub_saved[i]=old; /* retain original even if ACK is uncertain */
+            __atomic_fetch_or(&p12_shub_active,1u<<i,__ATOMIC_RELEASE);
+            if(ssp_cmd(SSP_CHANGE_DELAY,SSP_AP2HUB_WRITE,0,b,sizeof(b))){__atomic_store_n(&p127_shub_rate[id],200,__ATOMIC_RELAXED);__atomic_fetch_add(&p12_shub_changes,1u,__ATOMIC_RELAXED);}
+            else{__atomic_store_n(&p12_shub_fault,1,__ATOMIC_RELEASE);__atomic_store_n(&p12_shub_request,0,__ATOMIC_RELEASE);quiet=false;}
+        }
+    }
+}
 static void
 run(void)
 {
@@ -2382,6 +2425,7 @@ run(void)
 	idle_us = 4000;
 	gnss_live = true;
 	for (;;) {
+        p12_shub_step();
 		uint64_t on = console_want_on, off = console_want_off;
 
 		if (on | off) {

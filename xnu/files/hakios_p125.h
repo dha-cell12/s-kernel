@@ -97,6 +97,7 @@ extern uint32_t hakios_p1273_gate_watch;
 extern uint64_t hakios_p1273_events[2][P1273_EVENT_COUNT];
 extern uint64_t hakios_p1273_last_stop_lease,hakios_p1273_fault_seq,hakios_p127543_stop_at;
 extern uint32_t hakios_p1273_last_stop_reason, hakios_p12710_last_stop_subreason;
+extern uint32_t hakios_p12712_last_ufs_state;
 /* Rev11: shared hardware pilot owner, 0 none, 1 DVS, 2 panel. */
 extern uint32_t hakios_p12711_pilot_owner;
 static inline bool hakios_p12711_pilot_claim(uint32_t owner){

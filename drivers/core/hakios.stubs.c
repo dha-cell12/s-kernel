@@ -346,6 +346,8 @@ bool hakios_p124_ufs_safe(void);
 bool hakios_p124_ufs_safe(void) { return false; }
 bool hakios_p124_ufs_busy(void);
 bool hakios_p124_ufs_busy(void) { return true; }
+unsigned hakios_p12712_ufs_state(void);
+unsigned hakios_p12712_ufs_state(void){return 0x80000000u;}
 void hakios_ufs_init(void) {}
 void hakios_ufs_report(__unused const char *when) {}
 bool hakios_ufs_dev(__unused dev_t dev) { return false; }

@@ -18,7 +18,7 @@ struct s9_p1279_gl {
     uint64_t seed_hash_bytes[4],seed_hash_us[4];
     uint64_t backend_bytes[9];
     uint64_t p11_compare_bytes,p11_compare_us,p11_snapshot_bytes,p11_snapshot_us,p11_skip_bytes;
-    uint32_t p11_compare_n,p11_equal,p11_dirty,p11_snapshots,p11_budget_denied,p11_skips,p11_audit_dirty;
+    uint32_t p11_compare_n,p11_equal,p11_dirty,p11_snapshots,p11_budget_denied,p11_skips,p11_audit_dirty,p12_checks,p12_upload_denied,p12_switches;
 };
 static inline void s9_p1279_begin(struct s9_p1279_gl *p,uint64_t now){if(!p->first)p->first=now;}
 static inline void s9_p1279_hash(struct s9_p1279_gl *p,uint64_t bytes,uint64_t us,int same){

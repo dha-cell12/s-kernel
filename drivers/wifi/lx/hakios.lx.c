@@ -45,6 +45,9 @@ static inline void hakios_p126_hit(unsigned index){(void)index;}
 
 static LCK_GRP_DECLARE(lx_lock_group, "hakios-lx");
 static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
+extern int hakios_display_requested_on(void);
+static uint32_t p12_wifi_request,p12_wifi_attached,p12_wifi_fault;
+static uint64_t p12_wifi_events[5];
 
 /* ---- memory ------------------------------------------------------------------------------------------ */
 
@@ -402,12 +405,13 @@ lx_os_option(const char *name)
 	if(strcmp(name,"p127_ticker_wait")==0){hakios_p127_metric(6,0,1);return 0;}
 	if(strcmp(name,"p127_ticker_due")==0){hakios_p127_metric(6,1,1);return 0;}
 	if(strcmp(name,"p127_ticker_wake")==0){hakios_p127_metric(6,2,1);return 0;}
-	if(strcmp(name,"p127_intx")==0)return (hakios_p127_mode()&P127_WIFI)!=0;
-	if(strcmp(name,"p127_intx_attach")==0){hakios_p127_metric(4,0,1);return 0;}
-	if(strcmp(name,"p127_intx_irq")==0){hakios_p127_metric(4,1,1);return 0;}
-	if(strcmp(name,"p127_intx_watchdog")==0){hakios_p127_metric(4,2,1);return 0;}
-	if(strcmp(name,"p127_intx_fallback")==0){hakios_p127_metric(4,3,1);return 0;}
-	if(strcmp(name,"p127_intx_detach")==0){hakios_p127_metric(4,4,1);return 0;}
+	if(strcmp(name,"p127_intx")==0)return (hakios_p127_mode()&P127_WIFI)!=0 ||
+        (__atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p12_wifi_fault,__ATOMIC_ACQUIRE) && hakios_display_requested_on()==0);
+	if(strcmp(name,"p127_intx_attach")==0){__atomic_store_n(&p12_wifi_attached,1,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[0],1,__ATOMIC_RELAXED);hakios_p127_metric(4,0,1);return 0;}
+	if(strcmp(name,"p127_intx_irq")==0){__atomic_fetch_add(&p12_wifi_events[1],1,__ATOMIC_RELAXED);hakios_p127_metric(4,1,1);return 0;}
+	if(strcmp(name,"p127_intx_watchdog")==0){__atomic_fetch_add(&p12_wifi_events[2],1,__ATOMIC_RELAXED);hakios_p127_metric(4,2,1);return 0;}
+	if(strcmp(name,"p127_intx_fallback")==0){if(__atomic_exchange_n(&p12_wifi_request,0,__ATOMIC_ACQ_REL))__atomic_store_n(&p12_wifi_fault,1,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[3],1,__ATOMIC_RELAXED);hakios_p127_metric(4,3,1);return 0;}
+	if(strcmp(name,"p127_intx_detach")==0){__atomic_store_n(&p12_wifi_attached,0,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[4],1,__ATOMIC_RELAXED);hakios_p127_metric(4,4,1);return 0;}
 #else
 	if(strncmp(name,"p127_intx",9)==0 || strncmp(name,"p127_ticker",11)==0 || strncmp(name,"p1273_",6)==0)return 0;
 #endif
@@ -595,6 +599,17 @@ static uint32_t lx_irq_first;                   /* the GIC's number of vector 0;
  * wake counts and never including unrelated GIC devices. */
 static uint64_t p6_wifi_irq_handlers;
 SYSCTL_DECL(_kern_hakios);
+static int p12712_wifi_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=(int)__atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE);int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
+    if(v<0 || v>1)return EINVAL;if(v && __atomic_load_n(&p12_wifi_fault,__ATOMIC_ACQUIRE))return EIO;
+    __atomic_store_n(&p12_wifi_request,(uint32_t)v,__ATOMIC_RELEASE);return 0;
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_wifi,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_wifi_sysctl,"I","Rev12 OFF-only existing bounded INTx pilot; fault retires request");
+static int p12712_wifi_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[240];snprintf(out,sizeof(out),"version=1 request=%u attached=%u fault=%u attaches=%llu irq=%llu watchdog=%llu fallback=%llu detach=%llu",__atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_wifi_attached,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_wifi_fault,__ATOMIC_ACQUIRE),(unsigned long long)__atomic_load_n(&p12_wifi_events[0],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[1],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[2],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[3],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[4],__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_wifi_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_wifi_stats,"A","Rev12 INTx request and independent counters");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, p6_wifi_irqs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     &p6_wifi_irq_handlers, "P6 Wi-Fi bridge GIC handler invocations; not all system IRQs");
 static uint32_t lx_irq_pending;                 /* the vectors that have fired and are not dealt with yet */

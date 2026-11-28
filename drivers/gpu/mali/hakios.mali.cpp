@@ -72,6 +72,7 @@ bool hakios_mali_reclaim_safe(uint64_t seq);
 bool hakios_mali_unmap_checked(uint64_t gpu,uint64_t size);
 void HakiosMaliReap(void);
 void HakiosMaliP12711Stats(char *out, size_t size);
+void HakiosMaliP12712Backing(unsigned page,char *out,size_t size);
 
 void HakiosMaliStart(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -248,6 +249,21 @@ static uint32_t p11_pending,p11_highwater,p11_reclaimed,p11_pressure,p11_fence_t
 static uint64_t p11_next_generation;
 static uint64_t p11_deferred_bytes;
 static uint32_t p11_wrapped,p11_aligned4,p11_aligned16,p11_full_extent,p11_cache_missing,p11_clean_skipped;
+/* First eight small and eight large requests, immutable after release publication.
+ * No virtual addresses, no lock dependency on MiniIOSurface or BO lifetime. */
+struct p12_backing_record {uint64_t alloc,desc,map;uint32_t id,raw,flags,offset,ready;};
+static p12_backing_record p12_backing[16];
+static uint32_t p12_backing_claim[2];
+void HakiosMaliP12712Backing(unsigned page,char *out,size_t size){
+    size_t used=(size_t)snprintf(out,size,"version=1 page=%u format=id,raw,flags,alloc,desc,map,offset",page);
+    if(page>=4 || used>=size)return;
+    for(unsigned i=page*4;i<page*4+4;i++){
+        const p12_backing_record &r=p12_backing[i];
+        if(!__atomic_load_n(&r.ready,__ATOMIC_ACQUIRE))continue;
+        int n=snprintf(out+used,size-used," r%u=%u,%x,%u,%llu,%llu,%llu,%u",i,r.id,r.raw,r.flags,(unsigned long long)r.alloc,(unsigned long long)r.desc,(unsigned long long)r.map,r.offset);
+        if(n<0 || (size_t)n>=size-used)return;used+=(size_t)n;
+    }
+}
 #define P11_ZOMBIE_LIMIT 128u
 #define P11_ZOMBIE_BYTES (128ull<<20)
 static bool p11_dispose(struct mali_buffer *b){
@@ -595,6 +611,14 @@ static void p11_wrapped_reject(struct mali_surface *request, MiniIOSurface *s){
     uint64_t extent=s->client->getLength(),map=s->clientMap?s->clientMap->getLength():0;
     uint64_t alloc=s->info.allocSize;
     bool full=a16 && alloc && !(alloc&PAGE_MASK) && extent>=alloc && map>=alloc;
+    unsigned group=alloc>=1024u*1024u?1u:0u;
+    unsigned at=__atomic_fetch_add(&p12_backing_claim[group],1u,__ATOMIC_RELAXED);
+    if(at<8){
+        p12_backing_record &r=p12_backing[group*8+at];
+        r.id=request->surface;r.raw=(uint32_t)kIOReturnUnsupported;r.alloc=alloc;r.desc=extent;r.map=map;r.offset=s->info.offset;
+        r.flags=(a4?1u:0u)|(a16?2u:0u)|(full?4u:0u)|(s->kpixels?8u:0u)|(request->handle==kMaliDescribe?16u:0u);
+        __atomic_store_n(&r.ready,1u,__ATOMIC_RELEASE);
+    }
     __atomic_add_fetch(&p11_wrapped,1u,__ATOMIC_RELAXED);
     if(a4)__atomic_add_fetch(&p11_aligned4,1u,__ATOMIC_RELAXED);
     if(a16)__atomic_add_fetch(&p11_aligned16,1u,__ATOMIC_RELAXED);

@@ -27,7 +27,7 @@
 # P12.4: no delayed CPU stress during idle/thermal acquisition.
 # Explicit manual diagnostic only: /redwood/bin/cpu_test --benchmark
 # P12.7.3: use the single 5s cputop above; no duplicate process enumeration.
-# the kept data volume (var_hfs=) to the flash every 5 s: a reset loses no more than that (src/var_sync.c)
+# kept data volume: stock 5s flush; Rev12 optional bounded OFF coalescing (src/var_sync.c)
 /redwood/bin/var_sync 5 &
 # the device's name as the computer name (no lockdownd here): Bluetooth and Bonjour see it (src/devname.c)
 /redwood/bin/devname

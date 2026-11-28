@@ -47,7 +47,8 @@ struct cluster{unsigned online,sum_now,cur,touch_khz,frame_khz,scion_touch,boost
 #include "../../drivers/power/exynos/hakios.p12781_active.h"
 static bool p12781_profile=true,p1279_profile=true;
 static int p1277_admission_lock;
-static uint64_t p12781_tail_hits,p12781_tail_bypass;
+static uint64_t p12781_tail_hits,p12781_tail_bypass,p12_tail_reason[2][7],p12_tail_decisions[2],hakios_p127543_stop_at;
+static uint32_t p12_big_touch,p12_big_frame,hakios_p12712_last_ufs_state;
 #define NSEC_PER_MSEC 1000000ull
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n){*n=t;}
 static uint64_t p1277_boost_span(void){return 150*NSEC_PER_MSEC;}
@@ -73,6 +74,7 @@ static bool hakios_p545_disp_restored(void){return driver_owner<3;}
 static bool fake_begin(unsigned m,uint64_t until){assert(until>tick && !driver_owner);if(driver_fail_begin)return false;driver_owner=m;return true;}
 static bool fake_end(unsigned m){if(driver_fail_end || driver_owner!=m)return false;driver_owner=0;return true;}
 static bool hakios_p127545_mfc_qualified(void){return driver_qualified;}
+static bool hakios_p127545_mfc_probe(void){driver_qualified=true;return true;}
 static bool hakios_p127545_cam_qualified(void){return driver_qualified;}
 static bool hakios_p545_disp_qualified(unsigned m){return driver_qualified && (m==200000 || m==134000);}
 static bool hakios_p127545_mfc_begin(uint64_t u){return fake_begin(1,u);}
@@ -133,6 +135,8 @@ static void reset(void){
     p12710_backoff_reset();p12710_transient_aborts=p12710_last_subreason=p12710_active_samples=0;
     p1279_auto_pending=false;p1277_auto_enabled=1;p1277_auto_lease=hakios_p127_lease=0;
     p1277_l2_request=p1277_l2_module=p1277_l2_state=p1277_l2_result=p1277_l2_samples=0;
+    p12_mfc_request=p12_mfc_owned=p12_mfc_fault=p12_mfc_windows=p12_mfc_probe_ok=0;p12_mfc_quiet=p12_mfc_deadline=0;
+    p12_idle_last=p12_off_ticks=p12_active_ticks=p12_eligible_ticks=p12_eligible_active_ticks=0;p12_abort_cpu=p12_abort_ufs=p12_abort_input=p12_abort_thermal=0;
     driver_owner=0;driver_qualified=driver_live=true;driver_fail_begin=driver_fail_end=false;
     panel_owner=panel_compatible=false;
     p1277_burst_request=p1277_burst_owned=0;
@@ -199,6 +203,15 @@ int main(void){
     p1277_burst_cancel(tick);assert(hakios_p1273_trace_state==4);
     reset();p1277_burst_request=1;p1277_burst_until=tick+p1274_ticks_ms(10);
     advance(20);assert(!p1277_burst_request && !hakios_p1273_trace_state);
+    reset();p1277_auto_stage=5;p1277_auto_state=P77_READY;driver_qualified=false;
+    p12_mfc_request=1;p12_mfc_deadline=tick+p1274_ticks_ms(120000);
+    advance(1);advance(3000);assert(driver_qualified && p12_mfc_probe_ok==1);
+    advance(1);advance(3000);assert(p1277_auto_state==P77_ACTIVE);
+    advance(3000);advance(3000);advance(1);assert(p12_mfc_owned && driver_owner==1);
+    for(unsigned i=0;i<20;i++)advance(1000);
+    advance(1);assert(!driver_owner && !p12_mfc_request && p12_mfc_windows==1);
+    assert(p12_off_ticks>0 && p12_active_ticks>0);
+    puts("Rev12 MFC bounded request, qualification, restore and sampled residency PASS (mock)");
     puts("P1277 burst: sustained trigger, exact restore before trace, cancellation and timeout PASS (mock)");
     puts("P1277 layer2: clean, unqualified, panel conflict, display preemption and uncertain rollback PASS (mock)");
     puts("P1277 actual idle header: delayed admission, staged VSEL, ABOX, renewal, wake, refusal PASS (mock)");

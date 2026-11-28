@@ -1,44 +1,47 @@
-/*
- * The kept data volume (HFS Plus on USERDATA, var_hfs=) to the flash every few seconds. The phone is never shut
- * down: it is reset (the keys, the console's return), and what was only in the buffer cache or the journal's
- * memory at that moment was gone -- Settings, the Home Screen, an app's data: "every reboot is a fresh system"
- * (and sbca.c's boot52-53 lost files the same way). sync() starts the writes of every dirty buffer; F_FULLFSYNC on
- * the volume then waits for HFS's journal and asks the UFS device to flush its own cache.
- *
- *   usage: var_sync [SECONDS]      every SECONDS (default 5, 1 to 600), until the run ends
- */
+/* Preserve the HFS /private/var journal and device cache across hard resets.
+ * Rev12 optional screen-OFF coalescing; no claim that a lack of UFS writes
+ * proves the filesystem clean. Never skip an explicit filesystem fsync.
+ * Default 5s, opt-in 15/30s increases possible reset-loss window. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-
-int
-main(int argc, char **argv)
-{
-	long every = argc > 1 ? strtol(argv[1], NULL, 10) : 5;
-	unsigned long rounds = 0, failed = 0;
-
-	if (every < 1 || every > 600) {
-		every = 5;
-	}
-	printf("var_sync: /private/var to the flash every %ld s\n", every);
-	fflush(stdout);
-	for (;;) {
-		int fd;
-
-		sleep((unsigned)every);
-		sync();
-		fd = open("/private/var", O_RDONLY);
-		if (fd < 0 || fcntl(fd, F_FULLFSYNC) != 0) {
-			failed++;
-		}
-		if (fd >= 0) {
-			close(fd);
-		}
-		/* one line an hour, so the log says it is still at it */
-		if (++rounds % (unsigned long)(3600 / every) == 0) {
-			printf("var_sync: %lu flushes, %lu without F_FULLFSYNC\n", rounds, failed);
-			fflush(stdout);
-		}
-	}
+#include <stdint.h>
+#include <time.h>
+#include <sys/sysctl.h>
+static int getint(const char *key,int def){
+    int v=def;size_t n=sizeof(v);
+    return sysctlbyname(key,&v,&n,NULL,0)==0 && n==sizeof(v)?v:def;
+}
+static uint64_t mono_ms(void){
+    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t)!=0)return 0;
+    return (uint64_t)t.tv_sec*1000u+(uint64_t)t.tv_nsec/1000000u;
+}
+int main(int argc,char **argv){
+    long every=argc>1?strtol(argv[1],NULL,10):5;
+    unsigned long rounds=0,failed=0;
+    if(every<1 || every>600)every=5;
+    printf("var_sync: /private/var to the flash every %ld s\n",every);fflush(stdout);
+    unsigned elapsed=0;int retired=0,last_policy=0;
+    for(;;){
+        /* Poll only at the original 5s cadence, and never wait longer
+         * than the selected maximum. Unknown/read failure => stock. */
+        sleep((unsigned)every);elapsed+=(unsigned)every;
+        int requested=getint("kern.hakios.p12712_var_sync",0);
+        int display=getint("kern.hakios.hi_display_requested",-1);
+        int policy=!retired && every==5 && display==0 &&
+            (requested==15 || requested==30)?requested:0;
+        if(policy!=last_policy){printf("p12712-var-sync: requested=%d effective=%d on=%d retired=%d\n",requested,policy?policy:(int)every,display,retired);fflush(stdout);last_policy=policy;}
+        if(policy && elapsed<(unsigned)policy)continue;
+        uint64_t at=mono_ms();
+        sync();
+        int fd=open("/private/var",O_RDONLY);
+        int ok=fd>=0 && fcntl(fd,F_FULLFSYNC)==0;
+        if(fd>=0)close(fd);
+        if(!ok){failed++;if(requested)retired=1;}
+        uint64_t end=mono_ms();
+        if(every==5 || requested || !ok){printf("p12712-var-flush: begin_ms=%llu end_ms=%llu interval=%u on=%d ok=%d retired=%d\n",(unsigned long long)at,(unsigned long long)end,elapsed,display,ok,retired);fflush(stdout);}
+        elapsed=0;
+        if(++rounds%(unsigned long)(3600/every)==0){printf("var_sync: %lu flushes, %lu without F_FULLFSYNC\n",rounds,failed);fflush(stdout);}
+    }
 }
