@@ -21,12 +21,14 @@ static bool p1277_auto_table_ok,p1277_auto_stage_pass,p1277_auto_was_active;
 static bool p1279_auto_pending;
 static unsigned p12710_backoff_s,p12710_transient_aborts,p12710_last_subreason,p12710_active_samples;
 static uint64_t p12_idle_last,p12_off_ticks,p12_active_ticks,p12_eligible_ticks,p12_eligible_active_ticks;
+static uint64_t p13_floor_ticks,p13_suspend_ticks;
 static uint32_t p12_abort_cpu,p12_abort_ufs,p12_abort_input,p12_abort_thermal;
 static uint64_t p12710_backoff_until;
 static const unsigned p1277_auto_modes[]={17u,33u,49u,65u,5u};
 static const uint32_t p1277_auto_rates[]={949000u,832000u,715000u,598000u};
 static const uint32_t p1277_auto_uv[]={731250u,700000u,668750u,637500u};
 extern bool hakios_p1277_panel_auto_compatible(void);
+extern bool hakios_p12713_wifi_pending(void);
 
 /* Cached thermal/ownership evidence only. Called with gate spin lock held
  * by p127_guard or from the governor. The old audit admission (60/59/60)
@@ -37,6 +39,7 @@ static unsigned p12710_auto_guard_detail(uint64_t lease,unsigned *subreason){
     uint64_t now=mach_absolute_time();
     if(now>=(lease&~(uint64_t)P127_MASK))return 1;
     if(hakios_display_requested_on()!=0)return 4;
+    if(hakios_p12713_wifi_pending())return 6;
     if(!hakios_p123_input_quiet(now))return 7;
     if(!p124_enabled || !gov_running || gov_policy!=2 || ocp_on ||
        clusters[0].online!=4 || clusters[1].online!=4 ||
@@ -58,7 +61,10 @@ static unsigned p12710_auto_guard_detail(uint64_t lease,unsigned *subreason){
     int g=hakios_exynos_tmu_zone_mc(2),bat=hakios_battery_temperature();
     if(b<0 || l<0 || g<0 || bat<=0 || hakios_exynos_tmu_age_ms()>2000)return 3;
     if(b>=67000 || l>=66000 || g>=68000 || bat>=45)return 2;
-    unsigned mask=(hakios_p124_ufs_busy()?1u:0u) | (clusters[0].sum_now+clusters[1].sum_now>=200u?2u:0u);
+    /* Only a verified current-generation native UFS handshake can
+     * suppress bit 1. The CPU bit and all earlier hard guards are intact. */
+    bool io=(hakios_p124_ufs_busy() && !p13_ufs_can_bypass(lease,now)) || p13_ufs_suspend_expired(now);
+    unsigned mask=(io?1u:0u) | (clusters[0].sum_now+clusters[1].sum_now>=200u?2u:0u);
     if(mask){if(subreason)*subreason=mask;return 8;}
     if(hakios_p9_panel_auto_on() && !hakios_p1277_panel_auto_compatible())return 6;
     return 0;
@@ -127,6 +133,8 @@ static unsigned p1277_l2_request,p1277_l2_module,p1277_l2_state,p1277_l2_result,
 static uint64_t p1277_l2_until,p1277_l2_sample_at,p1277_l2_restore_until;
 static unsigned p12_mfc_request,p12_mfc_fault,p12_mfc_probe_ok,p12_mfc_windows,p12_mfc_owned;
 static uint64_t p12_mfc_quiet,p12_mfc_deadline;
+static unsigned p13_mfc_busy,p13_mfc_last;
+extern unsigned hakios_p12713_mfc_probe(void);
 static bool p1277_l2_restored(void){
     return hakios_p545_mfc_restored() && hakios_p545_cam_restored() && hakios_p545_disp_restored();
 }
@@ -170,7 +178,7 @@ static bool p1277_l2_end(unsigned m){
 static bool p1277_l2_tick(uint64_t now,uint64_t lease){
     if(!p1277_l2_request && !p1277_l2_state)return true;
     bool live=lease && __atomic_load_n(&hakios_p127_lease,__ATOMIC_ACQUIRE)==lease &&
-        !p1277_auto_guard_reason(lease) && p1277_auto_state==P77_ACTIVE &&
+        !p13_ufs_block_floor() && !p1277_auto_guard_reason(lease) && p1277_auto_state==P77_ACTIVE &&
         p1273_gate_faults()==p1277_auto_fault_mark;
     unsigned m=p1277_l2_state?p1277_l2_module:p1277_l2_request;
     /* Do not combine panel and a DISP clock owner in this revision. */
@@ -235,17 +243,21 @@ static void p12_mfc_tick(uint64_t now,uint64_t lease){
     }
     if(!p12_mfc_request || p12_mfc_fault || p12_mfc_owned || p1277_l2_state || p1277_l2_request)return;
     if(!p1277_l2_qualified(P77_L2_MFC)){
-        if(lease || p1277_auto_state!=P77_READY || !p1277_auto_legacy_idle() || !p1277_l2_restored() ||
+        if(lease || p13_ufs_block_floor() || p1277_auto_state!=P77_READY || !p1277_auto_legacy_idle() || !p1277_l2_restored() ||
            hakios_display_requested_on()!=0 || !hakios_p123_input_quiet(now) || p125_thermal_reason() ||
            !hakios_p124_ufs_safe() || hakios_p124_ufs_busy() || clusters[0].sum_now+clusters[1].sum_now>=150u){p12_mfc_quiet=0;return;}
         if(!p12_mfc_quiet){p12_mfc_quiet=now;return;}
         if(now-p12_mfc_quiet<p1274_ticks_ms(3000))return;
         p12_mfc_quiet=0;
-        if(hakios_p127545_mfc_probe())p12_mfc_probe_ok++;
+        /* Retry only untouched preflight/mutex failures, within the original deadline.
+         * Never retry uncertain hardware mutation. Legacy hakios_p127545_mfc_probe() remains strict. */
+        p13_mfc_last=hakios_p12713_mfc_probe();
+        if(p13_mfc_last==1)p12_mfc_probe_ok++;
+        else if(p13_mfc_last==0)p13_mfc_busy++;
         else{p12_mfc_fault=1;p12_mfc_request=0;}
         return;
     }
-    if(lease && p1277_auto_state==P77_ACTIVE && p12710_active_samples>=2 && !p1277_auto_guard_reason(lease) &&
+    if(lease && !p13_ufs_block_floor() && p1277_auto_state==P77_ACTIVE && p12710_active_samples>=2 && !p1277_auto_guard_reason(lease) &&
        (lease&~(uint64_t)P127_MASK)-now>=p1274_ticks_ms(28000)){
         p1277_l2_request=P77_L2_MFC;p12_mfc_owned=1;
     }
@@ -261,7 +273,7 @@ static int p12712_mfc_sysctl(__unused struct sysctl_oid *o,__unused void *a,__un
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_mfc,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_mfc_sysctl,"I","Rev12 existing functional leaf qualification and one bounded MFC window");
 static int p12712_mfc_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
-    if(!lck_mtx_try_lock(&p1277_auto_lock))return EBUSY;char out[160];snprintf(out,sizeof(out),"version=1 request=%u owned=%u fault=%u probes=%u windows=%u result=%u",p12_mfc_request,p12_mfc_owned,p12_mfc_fault,p12_mfc_probe_ok,p12_mfc_windows,p1277_l2_result);
+    if(!lck_mtx_try_lock(&p1277_auto_lock))return EBUSY;char out[200];snprintf(out,sizeof(out),"version=1 request=%u owned=%u fault=%u probes=%u windows=%u result=%u busy=%u probe_result=%u",p12_mfc_request,p12_mfc_owned,p12_mfc_fault,p12_mfc_probe_ok,p12_mfc_windows,p1277_l2_result,p13_mfc_busy,p13_mfc_last);
     lck_mtx_unlock(&p1277_auto_lock);return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_mfc_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_mfc_stats,"A","Rev12 MFC bounded request and result");
@@ -275,7 +287,7 @@ static int p1277_layer2_sysctl(__unused struct sysctl_oid *o,__unused void *a,__
     if(!lck_mtx_try_lock(&p1277_auto_lock))return EBUSY;
     uint64_t lease=__atomic_load_n(&p1277_auto_lease,__ATOMIC_ACQUIRE);
     if(v && (!p1277_auto_permission || p1277_auto_state!=P77_ACTIVE || !lease ||
-       p1277_auto_guard_reason(lease) || p1277_l2_request || p1277_l2_state ||
+       p13_ufs_block_floor() || p1277_auto_guard_reason(lease) || p1277_l2_request || p1277_l2_state ||
        !p1277_l2_restored() || (v>=P77_L2_DISP200 && hakios_p9_panel_auto_on()) ||
        !p1277_l2_qualified((unsigned)v))){
         lck_mtx_unlock(&p1277_auto_lock);return EPERM;
@@ -296,14 +308,14 @@ SYSCTL_PROC(_kern_hakios,OID_AUTO,p1277_layer2_stats,CTLTYPE_STRING|CTLFLAG_RD|C
 static bool p1277_auto_start(uint64_t now,unsigned mode,bool active){
     uint64_t span=p1274_ticks_ms(active?120000u:20000u);
     uint64_t lease=((now+span)&~(uint64_t)P127_MASK)|mode,expect=0;
-    if(!p1277_auto_legacy_idle() || p1277_auto_guard_reason(lease) || hakios_p124_ufs_busy() ||
+    if(!p1277_auto_legacy_idle() || p13_ufs_block_floor() || p1277_auto_guard_reason(lease) || hakios_p124_ufs_busy() ||
        clusters[0].sum_now+clusters[1].sum_now>=150u ||
        (P127_FLOOR(mode) && !p127_floor_safe(mode)) ||
        !hakios_p545_mfc_restored() || !hakios_p545_cam_restored() ||
        !hakios_p545_disp_restored())return false;
     lck_spin_lock(&p1273_gate_lock);
     p1273_gate_refresh_locked(now);
-    if(p1273_gate_phase || !p1273_gate_idle() || p1277_auto_guard_reason(lease)){
+    if(p1273_gate_phase || !p1273_gate_idle() || p13_ufs_block_floor() || p1277_auto_guard_reason(lease)){
         lck_spin_unlock(&p1273_gate_lock);return false;
     }
     p1277_auto_stop0=__atomic_load_n(&hakios_p127_abox[0],__ATOMIC_ACQUIRE);
@@ -475,6 +487,7 @@ static void p1277_auto_tick_locked(uint64_t now){
         unsigned subreason=0,why=p12710_auto_guard_detail(lease,&subreason);
         if(why){(void)hakios_p12710_stop_owned(lease,why,subreason);return;}
         if(p1277_auto_state==P77_ACTIVE){
+            if(p13_ufs_block_floor())return; /* do not renew/sample a suspended floor */
             if(p1279_profile && p12710_active_samples<2 && now>=p1277_auto_sample_at){
                 p1277_auto_sample_at=now+p1274_ticks_ms(3000);
                 if(p1277_auto_rate(598000u,false)){
@@ -531,7 +544,7 @@ static void p1277_auto_tick_locked(uint64_t now){
         (p1277_auto_abox_ok?P127545_COMPOSITE:65u);
     uint64_t hypothetical=((now+p1274_ticks_ms(20000))&~(uint64_t)P127_MASK)|mode;
     if(!p12754_optin() || !p1273_gate_enabled() || p1277_auto_guard_reason(hypothetical) ||
-       !p1273_gate_idle() || hakios_p124_ufs_busy() || !__atomic_load_n(&touch_last,__ATOMIC_ACQUIRE) ||
+       !p1273_gate_idle() || p13_ufs_block_floor() || hakios_p124_ufs_busy() || !__atomic_load_n(&touch_last,__ATOMIC_ACQUIRE) ||
        clusters[0].sum_now+clusters[1].sum_now>=150u ||
        (P127_FLOOR(mode) && !p127_floor_safe(mode))){
         p1277_auto_quiet=0;return;
@@ -545,7 +558,7 @@ static void p1277_auto_tick_locked(uint64_t now){
     (void)p1277_auto_start(now,mode,p1277_auto_stage>=5);
 }
 static void p1277_auto_tick(uint64_t now){
-    if(!p1277_auto_blocks())return;
+    if(!p1279_profile && !p1277_auto_blocks())return;
     if(!lck_mtx_try_lock(&p1277_auto_lock))return;
     uint64_t delta=p12_idle_last && now>=p12_idle_last && now-p12_idle_last<=p1274_ticks_ms(2000)?now-p12_idle_last:0;
     p12_idle_last=now;
@@ -555,10 +568,13 @@ static void p1277_auto_tick(uint64_t now){
         bool quiet=p1277_auto_stage>=5 && hakios_p123_input_quiet(now) && hakios_p124_ufs_safe() && !hakios_p124_ufs_busy() && clusters[0].sum_now+clusters[1].sum_now<200u;
         bool active=p1277_auto_state==P77_ACTIVE && lease && __atomic_load_n(&hakios_p127_lease,__ATOMIC_ACQUIRE)==lease;
         if(quiet)p12_eligible_ticks+=delta;
-        if(active)p12_active_ticks+=delta;
+        if(active){p12_active_ticks+=delta;
+            if(p13_ufs_block_floor())p13_suspend_ticks+=delta;
+            if(clusters[0].cur==598000u && !p13_ufs_block_floor())p13_floor_ticks+=delta;
+        }
         if(quiet && active)p12_eligible_active_ticks+=delta;
     }
-    p1277_auto_tick_locked(now);
+    if(p1277_auto_blocks())p1277_auto_tick_locked(now);
     lck_mtx_unlock(&p1277_auto_lock);
 }
 /* Governor context only; preserve admission -> auto -> gate ordering.
@@ -740,6 +756,16 @@ static int p12712_idle_stats(__unused struct sysctl_oid *o,__unused void *a,__un
     char out[240];snprintf(out,sizeof(out),"version=1 off_ms=%llu active_ms=%llu quiet_candidate_ms=%llu quiet_active_ms=%llu abort_cpu=%u abort_ufs=%u abort_input=%u abort_thermal=%u",(unsigned long long)(off/NSEC_PER_MSEC),(unsigned long long)(active/NSEC_PER_MSEC),(unsigned long long)(eligible/NSEC_PER_MSEC),(unsigned long long)(both/NSEC_PER_MSEC),p12_abort_cpu,p12_abort_ufs,p12_abort_input,p12_abort_thermal);
     lck_mtx_unlock(&p1277_auto_lock);return SYSCTL_OUT(req,out,strlen(out)+1);
 }
+static int p12713_idle_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    if(!lck_mtx_try_lock(&p1277_auto_lock))return EBUSY;
+    uint64_t floor=0,suspend=0;
+    absolutetime_to_nanoseconds(p13_floor_ticks,&floor);absolutetime_to_nanoseconds(p13_suspend_ticks,&suspend);
+    char out[200];snprintf(out,sizeof(out),"version=1 floor598_ms=%llu suspended_ms=%llu big_off_cap=%u cap_hits=%llu",
+        (unsigned long long)(floor/NSEC_PER_MSEC),(unsigned long long)(suspend/NSEC_PER_MSEC),
+        __atomic_load_n(&p13_big_off_cap,__ATOMIC_ACQUIRE)/1000u,(unsigned long long)__atomic_load_n(&p13_big_cap_hits,__ATOMIC_RELAXED));
+    lck_mtx_unlock(&p1277_auto_lock);return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_idle_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_idle_stats,"A","Rev13 sampled effective requested LITTLE598 vs suspended and BIG cap decisions");
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_idle_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_idle_stats,"A","Rev12 sampled idle residency and abort attribution, quiet candidate not full admission");
 static int p12710_auto_stats_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(!lck_mtx_try_lock(&p1277_auto_lock))return EBUSY;

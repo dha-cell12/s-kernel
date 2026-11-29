@@ -48,7 +48,12 @@ struct cluster{unsigned online,sum_now,cur,touch_khz,frame_khz,scion_touch,boost
 static bool p12781_profile=true,p1279_profile=true;
 static int p1277_admission_lock;
 static uint64_t p12781_tail_hits,p12781_tail_bypass,p12_tail_reason[2][7],p12_tail_decisions[2],hakios_p127543_stop_at;
-static uint32_t p12_big_touch,p12_big_frame,hakios_p12712_last_ufs_state;
+static uint32_t p12_big_touch,p12_big_frame,hakios_p12712_last_ufs_state,p13_big_off_cap;
+static uint64_t p13_big_cap_hits;
+static bool fake_floor_fenced,fake_floor_ack,fake_floor_expired;
+static bool p13_ufs_block_floor(void){return fake_floor_fenced;}
+static bool p13_ufs_can_bypass(uint64_t lease,uint64_t now){(void)now;return (lease&P127_MASK)==69 && fake_floor_ack;}
+static bool p13_ufs_suspend_expired(uint64_t now){(void)now;return fake_floor_expired;}
 #define NSEC_PER_MSEC 1000000ull
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n){*n=t;}
 static uint64_t p1277_boost_span(void){return 150*NSEC_PER_MSEC;}
@@ -61,6 +66,8 @@ static bool hakios_p123_input_quiet(uint64_t n){(void)n;return quiet;}
 static int hakios_display_requested_on(void){return display_on;}
 static bool hakios_p124_ufs_safe(void){return ufs_safe;}
 static bool hakios_p124_ufs_busy(void){return ufs_busy;}
+static bool wifi_pending;
+static bool hakios_p12713_wifi_pending(void){return wifi_pending;}
 static int hakios_exynos_tmu_zone_mc(int z){(void)z;return temperature;}
 static int hakios_battery_temperature(void){return 36;}
 static unsigned hakios_exynos_tmu_age_ms(void){return 10;}
@@ -74,7 +81,9 @@ static bool hakios_p545_disp_restored(void){return driver_owner<3;}
 static bool fake_begin(unsigned m,uint64_t until){assert(until>tick && !driver_owner);if(driver_fail_begin)return false;driver_owner=m;return true;}
 static bool fake_end(unsigned m){if(driver_fail_end || driver_owner!=m)return false;driver_owner=0;return true;}
 static bool hakios_p127545_mfc_qualified(void){return driver_qualified;}
-static bool hakios_p127545_mfc_probe(void){driver_qualified=true;return true;}
+static unsigned probe_result=1;
+static unsigned hakios_p12713_mfc_probe(void){if(probe_result==1)driver_qualified=true;return probe_result;}
+static bool hakios_p127545_mfc_probe(void){return hakios_p12713_mfc_probe()==1;}
 static bool hakios_p127545_cam_qualified(void){return driver_qualified;}
 static bool hakios_p545_disp_qualified(unsigned m){return driver_qualified && (m==200000 || m==134000);}
 static bool hakios_p127545_mfc_begin(uint64_t u){return fake_begin(1,u);}
@@ -136,14 +145,15 @@ static void reset(void){
     p1279_auto_pending=false;p1277_auto_enabled=1;p1277_auto_lease=hakios_p127_lease=0;
     p1277_l2_request=p1277_l2_module=p1277_l2_state=p1277_l2_result=p1277_l2_samples=0;
     p12_mfc_request=p12_mfc_owned=p12_mfc_fault=p12_mfc_windows=p12_mfc_probe_ok=0;p12_mfc_quiet=p12_mfc_deadline=0;
+    fake_floor_fenced=fake_floor_ack=fake_floor_expired=false;p13_floor_ticks=p13_suspend_ticks=0;
     p12_idle_last=p12_off_ticks=p12_active_ticks=p12_eligible_ticks=p12_eligible_active_ticks=0;p12_abort_cpu=p12_abort_ufs=p12_abort_input=p12_abort_thermal=0;
-    driver_owner=0;driver_qualified=driver_live=true;driver_fail_begin=driver_fail_end=false;
+    driver_owner=0;driver_qualified=driver_live=true;driver_fail_begin=driver_fail_end=false;probe_result=1;p13_mfc_busy=p13_mfc_last=0;
     panel_owner=panel_compatible=false;
     p1277_burst_request=p1277_burst_owned=0;
     p1277_burst_since=p1277_burst_trigger=p1277_burst_until=0;
     hakios_p1273_trace_state=hakios_p1274_trace_late=0;clusters[0].sum_now=clusters[1].sum_now=0;
     memset(hakios_p127_abox,0,sizeof(hakios_p127_abox));
-    display_on=false;ufs_safe=true;ufs_busy=false;quiet=true;bad_table=false;wrong_rate=false;pmic_error=0;fault_seq=0;
+    wifi_pending=false;display_on=false;ufs_safe=true;ufs_busy=false;quiet=true;bad_table=false;wrong_rate=false;pmic_error=0;fault_seq=0;
 }
 static void start_trial(void){advance(1);advance(3000);assert(p1277_auto_state==P77_TRIAL);}
 int main(void){
@@ -212,6 +222,23 @@ int main(void){
     advance(1);assert(!driver_owner && !p12_mfc_request && p12_mfc_windows==1);
     assert(p12_off_ticks>0 && p12_active_ticks>0);
     puts("Rev12 MFC bounded request, qualification, restore and sampled residency PASS (mock)");
+    reset();p1277_auto_stage=5;p1277_auto_state=P77_READY;driver_qualified=false;probe_result=0;
+    p12_mfc_request=1;p12_mfc_deadline=tick+p1274_ticks_ms(120000);
+    advance(1);advance(3000);assert(p13_mfc_busy==1 && !p12_mfc_fault && p12_mfc_request);
+    probe_result=2;advance(1);advance(3000);assert(p12_mfc_fault && !p12_mfc_request);
+    p1277_auto_enabled=0;p1277_auto_state=P77_FAULT;uint64_t off=p12_off_ticks;advance(100);assert(p12_off_ticks>off);
+    puts("Rev13 MFC untouched retry / hard retire, OFF accounting after retirement PASS (mock)");
+    reset();p1277_auto_stage=5;p1277_auto_abox_ok=1;advance(1);advance(3000);assert(p1277_auto_state==P77_ACTIVE);
+    wifi_pending=true;advance(1);assert(!hakios_p127_lease && !p1277_auto_fault);
+    advance(1);advance(2000);assert(!p1277_auto_lease && p1277_auto_enabled);
+    wifi_pending=false;advance(1);advance(3000);assert(p1277_auto_state==P77_ACTIVE);
+    fault_seq++;advance(1);assert(p1277_auto_fault==2 && !p1277_auto_enabled);
+    puts("Rev13 local Wi-Fi handoff fence and global hard fault preservation PASS (mock)");
+    reset();p1277_auto_stage=5;p1277_auto_abox_ok=1;advance(1);advance(3000);assert(p1277_auto_state==P77_ACTIVE);
+    old=hakios_p127_lease;fake_floor_fenced=fake_floor_ack=ufs_busy=true;advance(100);assert(hakios_p127_lease==old && p13_suspend_ticks>0);
+    ufs_busy=false;advance(200);assert(hakios_p127_lease==old);fake_floor_fenced=fake_floor_ack=false;advance(100);assert(p13_floor_ticks>0);
+    fake_floor_fenced=fake_floor_ack=ufs_busy=true;clusters[0].sum_now=200;advance(1);assert(!hakios_p127_lease);
+    puts("Rev13 scoped floor suspend retains lease, CPU abort remains hard guard PASS (mock)");
     puts("P1277 burst: sustained trigger, exact restore before trace, cancellation and timeout PASS (mock)");
     puts("P1277 layer2: clean, unqualified, panel conflict, display preemption and uncertain rollback PASS (mock)");
     puts("P1277 actual idle header: delayed admission, staged VSEL, ABOX, renewal, wake, refusal PASS (mock)");

@@ -13,6 +13,7 @@
  * A kernel built without the object has the lx_start() at the end of this file, which says so.
  */
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #if __has_include(<kern/hakios_p125.h>)
 #include <kern/hakios_p125.h>
 #else
@@ -48,6 +49,12 @@ static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
 extern int hakios_display_requested_on(void);
 static uint32_t p12_wifi_request,p12_wifi_attached,p12_wifi_fault;
 static uint64_t p12_wifi_events[5];
+/* Only an independent runtime missed/empty IRQ fallback can be local.
+ * A pending handoff fences automatic idle until detach + poll completes. */
+static uint32_t p13_wifi_pending,p13_wifi_reason,p13_wifi_local,p13_wifi_independent;
+static uint64_t p13_wifi_at;
+bool hakios_p12713_wifi_pending(void);
+bool hakios_p12713_wifi_pending(void){return __atomic_load_n(&p13_wifi_pending,__ATOMIC_ACQUIRE)!=0;}
 
 /* ---- memory ------------------------------------------------------------------------------------------ */
 
@@ -407,11 +414,38 @@ lx_os_option(const char *name)
 	if(strcmp(name,"p127_ticker_wake")==0){hakios_p127_metric(6,2,1);return 0;}
 	if(strcmp(name,"p127_intx")==0)return (hakios_p127_mode()&P127_WIFI)!=0 ||
         (__atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p12_wifi_fault,__ATOMIC_ACQUIRE) && hakios_display_requested_on()==0);
-	if(strcmp(name,"p127_intx_attach")==0){__atomic_store_n(&p12_wifi_attached,1,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[0],1,__ATOMIC_RELAXED);hakios_p127_metric(4,0,1);return 0;}
+	if(strcmp(name,"p127_intx_attach")==0){__atomic_store_n(&p13_wifi_independent,!(hakios_p127_mode()&P127_WIFI) && __atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);__atomic_store_n(&p12_wifi_attached,1,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[0],1,__ATOMIC_RELAXED);hakios_p127_metric(4,0,1);return 0;}
 	if(strcmp(name,"p127_intx_irq")==0){__atomic_fetch_add(&p12_wifi_events[1],1,__ATOMIC_RELAXED);hakios_p127_metric(4,1,1);return 0;}
 	if(strcmp(name,"p127_intx_watchdog")==0){__atomic_fetch_add(&p12_wifi_events[2],1,__ATOMIC_RELAXED);hakios_p127_metric(4,2,1);return 0;}
-	if(strcmp(name,"p127_intx_fallback")==0){if(__atomic_exchange_n(&p12_wifi_request,0,__ATOMIC_ACQ_REL))__atomic_store_n(&p12_wifi_fault,1,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[3],1,__ATOMIC_RELAXED);hakios_p127_metric(4,3,1);return 0;}
-	if(strcmp(name,"p127_intx_detach")==0){__atomic_store_n(&p12_wifi_attached,0,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[4],1,__ATOMIC_RELAXED);hakios_p127_metric(4,4,1);return 0;}
+	if(strncmp(name,"p127_intx_fallback",18)==0){
+        unsigned reason=strcmp(name,"p127_intx_fallback_attach")==0?1u:
+            strcmp(name,"p127_intx_fallback_storm")==0?2u:
+            strcmp(name,"p127_intx_fallback_missed")==0?3u:
+            strcmp(name,"p127_intx_fallback_empty")==0?4u:0u;
+        /* Fence first; do not lose a legacy owner's fault or classify an
+         * unverified attach/storm/unknown failure as benign. */
+        bool local=(reason==3 || reason==4) &&
+            __atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&p12_wifi_attached,__ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&p13_wifi_independent,__ATOMIC_ACQUIRE) &&
+            !(hakios_p127_mode()&P127_WIFI);
+        if(local)__atomic_store_n(&p13_wifi_pending,1,__ATOMIC_RELEASE);
+        __atomic_store_n(&p13_wifi_reason,reason,__ATOMIC_RELAXED);
+        __atomic_store_n(&p13_wifi_at,mach_absolute_time(),__ATOMIC_RELAXED);
+        if(__atomic_exchange_n(&p12_wifi_request,0,__ATOMIC_ACQ_REL))__atomic_store_n(&p12_wifi_fault,1,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&p12_wifi_events[3],1,__ATOMIC_RELAXED);
+        if(!local)hakios_p127_metric(4,3,1);
+        return 0;
+    }
+    if(strcmp(name,"p127_intx_poll_restored")==0){
+        /* Poller publishes only after synchronous detach and one ordinary
+         * handler iteration. Keep global hard faults untouched. */
+        if(!__atomic_load_n(&p12_wifi_attached,__ATOMIC_ACQUIRE) &&
+           __atomic_exchange_n(&p13_wifi_pending,0,__ATOMIC_ACQ_REL))
+            __atomic_fetch_add(&p13_wifi_local,1,__ATOMIC_RELAXED);
+        return 0;
+    }
+	if(strcmp(name,"p127_intx_detach")==0){__atomic_store_n(&p13_wifi_independent,0,__ATOMIC_RELEASE);__atomic_store_n(&p12_wifi_attached,0,__ATOMIC_RELEASE);__atomic_fetch_add(&p12_wifi_events[4],1,__ATOMIC_RELAXED);hakios_p127_metric(4,4,1);return 0;}
 #else
 	if(strncmp(name,"p127_intx",9)==0 || strncmp(name,"p127_ticker",11)==0 || strncmp(name,"p1273_",6)==0)return 0;
 #endif
@@ -609,6 +643,13 @@ static int p12712_wifi_stats(__unused struct sysctl_oid *o,__unused void *a,__un
     char out[240];snprintf(out,sizeof(out),"version=1 request=%u attached=%u fault=%u attaches=%llu irq=%llu watchdog=%llu fallback=%llu detach=%llu",__atomic_load_n(&p12_wifi_request,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_wifi_attached,__ATOMIC_ACQUIRE),__atomic_load_n(&p12_wifi_fault,__ATOMIC_ACQUIRE),(unsigned long long)__atomic_load_n(&p12_wifi_events[0],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[1],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[2],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[3],__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p12_wifi_events[4],__ATOMIC_RELAXED));
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
+static int p12713_wifi_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[180];snprintf(out,sizeof(out),"version=1 pending=%u reason=%u restored_local=%u at=%llu",
+        __atomic_load_n(&p13_wifi_pending,__ATOMIC_ACQUIRE),__atomic_load_n(&p13_wifi_reason,__ATOMIC_RELAXED),
+        __atomic_load_n(&p13_wifi_local,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&p13_wifi_at,__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_wifi_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_wifi_stats,"A","Rev13 handoff pending/reason/verified local retire");
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_wifi_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_wifi_stats,"A","Rev12 INTx request and independent counters");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, p6_wifi_irqs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     &p6_wifi_irq_handlers, "P6 Wi-Fi bridge GIC handler invocations; not all system IRQs");

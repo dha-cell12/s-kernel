@@ -76,6 +76,10 @@ hakios_rtc_boot_time(uint64_t epoch)
 #endif
 
 #ifndef HAKIOS_EXYNOS_CPUFREQ
+bool hakios_p12713_ufs_enter(void);
+void hakios_p12713_ufs_leave(void);
+bool hakios_p12713_ufs_enter(void){return false;}
+void hakios_p12713_ufs_leave(void){}
 bool hakios_exynos_cpufreq_gov_start(void);
 bool
 hakios_exynos_cpufreq_gov_start(void)
@@ -91,6 +95,8 @@ void hakios_exynos_cpufreq_frame(void);
 void hakios_exynos_cpufreq_frame(void) {}
 bool hakios_p123_input_quiet(uint64_t now);
 bool hakios_p123_input_quiet(__unused uint64_t now) { return false; }
+bool hakios_p12713_anim_ready(uint64_t now);
+bool hakios_p12713_anim_ready(__unused uint64_t now){return false;}
 #endif
 
 #ifndef HAKIOS_EXYNOS_TMU
@@ -237,6 +243,8 @@ bool hakios_wifi_network(__unused uint8_t *name, __unused unsigned *name_length,
 #ifndef HAKIOS_EXYNOS_MFC
 bool hakios_p545_mfc_restored(void){return true;}
 bool hakios_p127545_mfc_probe(void){return false;}
+unsigned hakios_p12713_mfc_probe(void);
+unsigned hakios_p12713_mfc_probe(void){return 0;}
 bool hakios_p127545_mfc_begin(__unused uint64_t until){return false;}
 bool hakios_p127545_mfc_live(void){return false;}
 bool hakios_p127545_mfc_end(void){return false;}
@@ -348,6 +356,8 @@ bool hakios_p124_ufs_busy(void);
 bool hakios_p124_ufs_busy(void) { return true; }
 unsigned hakios_p12712_ufs_state(void);
 unsigned hakios_p12712_ufs_state(void){return 0x80000000u;}
+bool hakios_p12713_ufs_untracked(void);
+bool hakios_p12713_ufs_untracked(void){return true;}
 void hakios_ufs_init(void) {}
 void hakios_ufs_report(__unused const char *when) {}
 bool hakios_ufs_dev(__unused dev_t dev) { return false; }

@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <time.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 static int getint(const char *key,int def){
     int v=def;size_t n=sizeof(v);
@@ -33,14 +34,14 @@ int main(int argc,char **argv){
             (requested==15 || requested==30)?requested:0;
         if(policy!=last_policy){printf("p12712-var-sync: requested=%d effective=%d on=%d retired=%d\n",requested,policy?policy:(int)every,display,retired);fflush(stdout);last_policy=policy;}
         if(policy && elapsed<(unsigned)policy)continue;
-        uint64_t at=mono_ms();
+        uint64_t at=mono_ms(),tick0=mach_absolute_time();
         sync();
         int fd=open("/private/var",O_RDONLY);
         int ok=fd>=0 && fcntl(fd,F_FULLFSYNC)==0;
         if(fd>=0)close(fd);
         if(!ok){failed++;if(requested)retired=1;}
-        uint64_t end=mono_ms();
-        if(every==5 || requested || !ok){printf("p12712-var-flush: begin_ms=%llu end_ms=%llu interval=%u on=%d ok=%d retired=%d\n",(unsigned long long)at,(unsigned long long)end,elapsed,display,ok,retired);fflush(stdout);}
+        uint64_t end=mono_ms(),tick1=mach_absolute_time();
+        if(every==5 || requested || !ok){printf("p12712-var-flush: begin_ms=%llu end_ms=%llu interval=%u on=%d ok=%d retired=%d begin_ticks=%llu end_ticks=%llu\n",(unsigned long long)at,(unsigned long long)end,elapsed,display,ok,retired,(unsigned long long)tick0,(unsigned long long)tick1);fflush(stdout);}
         elapsed=0;
         if(++rounds%(unsigned long)(3600/every)==0){printf("var_sync: %lu flushes, %lu without F_FULLFSYNC\n",rounds,failed);fflush(stdout);}
     }

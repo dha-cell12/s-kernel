@@ -10,6 +10,8 @@ struct s9_p1279_gl {
     uint64_t hash_bytes,hash_us,frame_hash_bytes,frame_hash_us,cpu,paired_wall;
     uint64_t share_bytes[P9_SHARE_REASONS],share_us[P9_SHARE_REASONS];
     uint64_t upload_bytes,lock_us,convert_us,teximage_us;
+    uint64_t p13_draw,p13_present,p13_sync,p13_copy,p13_stage_wall,p13_first_us,p13_refill_us;
+    uint32_t p13_stage_n,p13_stage_invalid,p13_first_n,p13_refill_n;
     uint32_t frames,zero_frames,hash_same,hash_dirty,cpu_n,share_n[P9_SHARE_REASONS];
     uint32_t upload_n,flush_n,finish_n,fence_n,blit_n;
     uint32_t backend_n[9],backend_last_error;

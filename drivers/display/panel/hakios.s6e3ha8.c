@@ -787,9 +787,14 @@ static void fresh_worker(thread_call_param_t a __unused,thread_call_param_t b __
     }
     __atomic_store_n(&fresh_ready,0,__ATOMIC_RELEASE);
     if(hakios_display_requested_on()!=1){if(held)(void)hakios_p1278_dpu_hold_end();if(rev8){p1277_panel_retire();p1278_reason=7;p1278_reviewed=0;panel_asleep=true;__atomic_store_n(&p1277_panel_wake_uncertain,1,__ATOMIC_RELEASE);}lck_mtx_unlock(panel_lock);return;}
+    if(rev8)say("p12713-panel-wake: phase=before29 at=%llu gen=%u latch=%u held=%u replay=%u cmd_ok=%u refusal=%x deadline=%llu not_before=%llu\n",
+        (unsigned long long)mach_absolute_time(),gen,latched,held,p1278_replay_ok,p1278_wake_cmd_ok,p1278_refusal,
+        (unsigned long long)fresh_deadline,(unsigned long long)p1278_not_before);
     bool ok=dsim_send(key_on,sizeof(key_on)) && dsim_send(on,sizeof(on));
     ok=dsim_send(key_off,sizeof(key_off)) && ok;
     if(held && !hakios_p1278_dpu_hold_end()){ok=false;p1278_wake_cmd_ok=false;p1278_refusal|=P78_RESTORE;}
+    if(rev8)say("p12713-panel-wake: phase=after29 at=%llu gen=%u latch=%u command_restore_ok=%u refusal=%x\n",
+        (unsigned long long)mach_absolute_time(),gen,latched,ok,p1278_refusal);
     bool persistent=__atomic_load_n(&p1277_panel_persistent,__ATOMIC_ACQUIRE)!=0;
     if(latched && ok){fresh_ok++;if(rev8){p1278_clean_cycles++;p1278_reason=0;p1278_refusal=0;}}else{
         if(rev8){p1278_reason=ok?5:6;p1278_reviewed=0;p1278_refusal|=ok?P78_FRAME:P78_COMMAND;}

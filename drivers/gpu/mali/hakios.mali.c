@@ -276,6 +276,9 @@ static uint32_t p1277_dvs_high_count, p1277_dvs_rebase_count, p1277_dvs_last_vse
 static uint32_t p12_dvs_floor_uv=850000u,p12_dvs_wake0,p12_dvs_850_ok;
 static uint32_t p12_rail_valid,p12_rail_vsel,p12_floor_policy,p12_floor_effective;
 static uint64_t p12_rail_at,p12_floor_hits,p12_floor_bypass;
+static uint32_t p13_anim_policy,p13_anim_reason;
+static uint64_t p13_anim_hits,p13_anim_bypass;
+extern bool hakios_p12713_anim_ready(uint64_t now);
 static bool p1277_dvs_fallback_locked(void);
 static uint32_t pll_mhz(void);
 static void g3d_lab_monitor_start(void);
@@ -3116,7 +3119,21 @@ gov_window(uint64_t now, uint64_t busy)
                 /* Never lower the load governor's own demand. Input or fast frames restore stock. */
                 uint64_t age=0;absolutetime_to_nanoseconds(now-last,&age);
                 bool quiet=s9_p123_floor_eligible(1,hakios_display_requested_on(),hakios_p123_input_quiet(now),hakios_exynos_tmu_age_ms()<=2000,mc,__atomic_load_n(&p123_static_streak,__ATOMIC_ACQUIRE),__atomic_load_n(&p123_gap_ms,__ATOMIC_RELAXED),age/NSEC_PER_MSEC,load);
-                if(quiet){effective_floor=p12_floor_policy;p12_floor_hits++;}else p12_floor_bypass++;
+                /* Only a separate 338MHz pilot may relax the static cadence
+                 * guard, after touch release and consecutive timely presents.
+                 * The ordinary load demand, down hysteresis and thermal cap win. */
+                bool anim=false;
+                if(!quiet && p13_anim_policy && p12_floor_policy==338){
+                    uint64_t gap=__atomic_load_n(&p123_gap_ms,__ATOMIC_RELAXED);
+                    unsigned reason=(hakios_display_requested_on()!=1?1u:0u) |
+                        (!hakios_p12713_anim_ready(now)?2u:0u) |
+                        (hakios_exynos_tmu_age_ms()>2000 || mc<0 || mc>=70000?4u:0u) |
+                        (gap<11 || gap>22 || age/NSEC_PER_MSEC>25?8u:0u) |
+                        (load>12?16u:0u);
+                    p13_anim_reason=reason;anim=reason==0;
+                    if(anim)p13_anim_hits++;else p13_anim_bypass++;
+                }
+                if(quiet || anim){effective_floor=p12_floor_policy;p12_floor_hits++;}else p12_floor_bypass++;
             }
             p12_floor_effective=effective_floor;
 			if(p123_floor_active(now)){
@@ -3276,6 +3293,9 @@ gov_rebase(void)
         rail_changed=true;
         p1277_dvs_last_vsel=gov_vsel(gov_level);
         p1277_dvs_rebase_count++;
+        say("p12713-dvs-wake: at=%llu rebase=%u mhz=%u readback_vsel=%u valid=%u target_vsel=%u\n",
+            (unsigned long long)p12_rail_at,p1277_dvs_rebase_count,g3d_rates[gov_level].mhz,
+            p12_rail_vsel,p12_rail_valid,p1277_dvs_last_vsel);
     } else if (gov_dvs) {
         /* Legacy DVS too must not index an unknown OPP after power-on. */
         if (gov_level >= GOV_LEVELS || !rail_set(gov_vsel(gov_level))) {
@@ -3677,9 +3697,25 @@ static int p12712_gpu_floor_sysctl(__unused struct sysctl_oid *o,__unused void *
     if(v!=0 && v!=338 && v!=260)return EINVAL;
     if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;
     if(p1277_dvs_live || (v && (!p11_profile || !gov_on || gov_frame_mhz!=450 || g3d_lab_fault || p123_floor_active(mach_absolute_time())))){lck_mtx_unlock(&mali_job_lock);return EBUSY;}
-    p12_floor_policy=(uint32_t)v;lck_mtx_unlock(&mali_job_lock);return 0;
+    p12_floor_policy=(uint32_t)v;if(v!=338)p13_anim_policy=0;lck_mtx_unlock(&mali_job_lock);return 0;
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_gpu_floor,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_gpu_floor_sysctl,"I","Rev12 quiet presentation floor pilot 0 stock 338 or260 MHz; DVS excluded");
+static int p12713_gpu_anim_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;int v=(int)p13_anim_policy;lck_mtx_unlock(&mali_job_lock);
+    int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
+    if(v!=0 && v!=1)return EINVAL;
+    if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;
+    if(v && (p12_floor_policy!=338 || p1277_dvs_live || g3d_lab_fault)){lck_mtx_unlock(&mali_job_lock);return EPERM;}
+    p13_anim_policy=(uint32_t)v;lck_mtx_unlock(&mali_job_lock);return 0;
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_gpu_anim,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_gpu_anim_sysctl,"I","Rev13 optional settled light-animation floor at 338MHz only");
+static int p12713_gpu_stats_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;
+    char out[200];snprintf(out,sizeof(out),"version=1 anim=%u hits=%llu bypass=%llu reason=%u dvs_rebases=%u",
+        p13_anim_policy,(unsigned long long)p13_anim_hits,(unsigned long long)p13_anim_bypass,p13_anim_reason,p1277_dvs_rebase_count);
+    lck_mtx_unlock(&mali_job_lock);return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_gpu_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_gpu_stats_sysctl,"A","Rev13 light animation reasons and DVS rebase count");
 static int p12712_dvs_floor_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;int v=(int)(p12_dvs_floor_uv/1000u);lck_mtx_unlock(&mali_job_lock);
     int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
@@ -3701,6 +3737,8 @@ static int p12711_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12711_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12711_revision_sysctl,"I","Rev11 revision");
 static int p12712_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){int v=12;return SYSCTL_OUT(req,&v,sizeof(v));}
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_revision_sysctl,"I","Rev12 revision");
+static int p12713_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){int v=13;return SYSCTL_OUT(req,&v,sizeof(v));}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_revision_sysctl,"I","Rev13 revision");
 static int p12711_hash_policy_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     int v=(int)__atomic_load_n(&p11_hash_policy,__ATOMIC_ACQUIRE);
     int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);

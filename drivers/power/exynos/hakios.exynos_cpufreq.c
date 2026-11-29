@@ -156,6 +156,7 @@
 #include <sys/hakios.scion_gov.h>
 #include "hakios.p12_thermal.h"
 #include "hakios.p12781_active.h"
+#include "hakios.p12713_floor.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -305,6 +306,25 @@ static bool p12781_profile,p1279_profile;
 static uint64_t p12781_tail_hits,p12781_tail_bypass;
 static uint64_t p12_tail_reason[2][7],p12_tail_decisions[2];
 static uint32_t p12_big_touch,p12_big_frame;
+/* Rev13 lower-only OFF ceiling; independent of floor/lease ownership. */
+static uint32_t p13_big_off_cap;
+static uint64_t p13_big_cap_hits;
+SYSCTL_DECL(_kern_hakios);
+static int p12713_big_off_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    int v=(int)__atomic_load_n(&p13_big_off_cap,__ATOMIC_ACQUIRE)/1000;
+    int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
+    if(v!=0 && v!=1066 && v!=858)return EINVAL;
+    if(v && (!p1279_profile || gov_policy!=2))return EPERM;
+    if(v){
+        bool found=false;
+        for(unsigned i=0;i<clusters[1].n;i++)if(clusters[1].levels[i]==(uint32_t)v*1000u)found=true;
+        if(!found)return ENOTSUP;
+    }
+    __atomic_store_n(&p13_big_off_cap,(uint32_t)v*1000u,__ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_big_off,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_big_off_sysctl,"I","Rev13 lower-only BIG OFF cap MHz 0/1066/858");
+
 static bool p1277_active_now(void){
     return __atomic_load_n(&p1277_active_enabled,__ATOMIC_ACQUIRE)!=0;
 }
@@ -355,6 +375,17 @@ hakios_p123_input_quiet(uint64_t now)
     if (!last || now < last) return false;
     nanoseconds_to_absolutetime(3000ull * NSEC_PER_MSEC,&span);
     return now-last >= span;
+}
+/* Short settled-input proof only for the independent 338MHz animation
+ * floor. Does not weaken Composite69's 3s input guard. */
+bool hakios_p12713_anim_ready(uint64_t now);
+bool hakios_p12713_anim_ready(uint64_t now){
+    uint64_t last=__atomic_load_n(&touch_last,__ATOMIC_ACQUIRE),span=0;
+    nanoseconds_to_absolutetime(200ull*NSEC_PER_MSEC,&span);
+    return __atomic_load_n(&gov_running,__ATOMIC_ACQUIRE) && !__atomic_load_n(&fingers,__ATOMIC_ACQUIRE) &&
+        last && now>=last && now-last>=span &&
+        __atomic_load_n(&p12_frame_streak,__ATOMIC_ACQUIRE)>=12 &&
+        now>=__atomic_load_n(&p12_late_until,__ATOMIC_ACQUIRE);
 }
 static struct {
 	uint32_t raise_n, top_n, top_missed, acpm_n;
@@ -753,6 +784,19 @@ p1241_timer_stats_sysctl(__unused struct sysctl_oid *oidp,
 P1241_TIMER_SYSCTL(0); P1241_TIMER_SYSCTL(1); P1241_TIMER_SYSCTL(2); P1241_TIMER_SYSCTL(3);
 P1241_TIMER_SYSCTL(4); P1241_TIMER_SYSCTL(5); P1241_TIMER_SYSCTL(6); P1241_TIMER_SYSCTL(7);
 #undef P1241_TIMER_SYSCTL
+/* No UFS caller owns ACPM or the governor mutex. Packed references
+ * cover queued AND issued I/O, including the write mutex wait. */
+static uint32_t p13_ufs_hold_ms,p13_ufs_retired;
+static uint64_t p13_ufs_gate,p13_ufs_done_at,p13_ufs_began;
+static uint64_t p13_ufs_waits,p13_ufs_wait_ticks,p13_ufs_wait_max,p13_ufs_timeout;
+static uint64_t p13_ufs_episodes,p13_ufs_resumes,p13_ufs_requests,p13_ufs_raises;
+static bool p13_ufs_block_floor(void){
+    uint64_t s=__atomic_load_n(&p13_ufs_gate,__ATOMIC_ACQUIRE);
+    return p13_ufs_count(s)!=0 || (s&P13_UFS_READY)!=0;
+}
+static bool p13_ufs_can_bypass(uint64_t lease,uint64_t now);
+static bool p13_ufs_suspend_expired(uint64_t now);
+static void p13_ufs_revoke(void);
 #include "hakios.p125_sysctl.h"
 
 /* kern.hakios.gov_policy: gov_policy=, changed while the system runs (the USB console's "sysctl kern.hakios.gov_policy=N") */
@@ -1053,6 +1097,13 @@ ceiling_now(struct cluster *c)
 	max=p1273_cap_ceiling(c,max);
 	max=p1274_ceiling(c,max);
 	max=p12753_ceiling(c,max);
+    uint32_t off_cap=__atomic_load_n(&p13_big_off_cap,__ATOMIC_ACQUIRE);
+    if(c==&clusters[1] && off_cap && gov_policy==2 &&
+       hakios_display_requested_on()==0 && hakios_p123_input_quiet(mach_absolute_time()) &&
+       max>off_cap){
+        max=off_cap;
+        __atomic_fetch_add(&p13_big_cap_hits,1,__ATOMIC_RELAXED);
+    }
 	return c->levels[level_at_most(c, max)];
 }
 
@@ -1431,6 +1482,13 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 	uint64_t began, took, bounce;
 	int e;
 
+    /* Normal load downshifts must not cross a published UFS reference.
+     * Thermal ceiling always wins: retire the optional pilot rather than
+     * overriding thermal policy. */
+    if(c==&clusters[0] && khz<1053000u && p13_ufs_block_floor()){
+        if(max>=1053000u)khz=1053000u;
+        else p13_ufs_revoke();
+    }
 	if (c == &clusters[1]) {
 		ocp_level(khz);         /* (cpufreq_ocp=1 only: before the change, as exynos-ocp's PRECHANGE notifier) */
 	}
@@ -1941,6 +1999,7 @@ summary(uint64_t seconds)
 }
 
 #include "hakios.p1277_idle.h"
+#include "hakios.p12713_ufs.h"
 
 static void
 gov_thread(void *arg __unused, wait_result_t wr __unused)
@@ -1971,6 +2030,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			(void)thread_block(NULL);
 			now = mach_absolute_time();
+            p13_ufs_service(now);
 			if (boost_due(now)) {
 				/* (not woken by itself again this window: a request the APM refused waits for the next) */
 				tried = true;
@@ -1983,6 +2043,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		p1274_tick(now); /* bounded direct TMU, recorder and lower-only OFF policy */
 		p12753_audit_tick(now); /* delayed battery audit; bounded legacy policy leases */
 		p12752_idle_tick(now); /* explicit independent quiet-window evidence */
+        p13_ufs_service(now); /* governor-owned ACPM, outside all UFS locks */
 		p1279_auto_admit(); /* one autonomous owner; same admission locks */
         p1277_auto_tick(now); /* independent same-boot automatic qualification */
 		if(!__atomic_load_n(&hakios_p1274_trace_late,__ATOMIC_ACQUIRE))

@@ -227,6 +227,7 @@ static void
 poller(void *argument)
 {
 	unsigned ms = lx_os_option("brcmfmac_poll_ms");
+	bool restore_pending=false;
 
 	ms = ms == 0 ? 2 : ms;
 	lp.poll_self = lx_os_thread_self();
@@ -236,7 +237,9 @@ poller(void *argument)
 		if(!wanted && !lp.exp_line)__atomic_store_n(&lp.exp_fault,false,__ATOMIC_RELEASE);
 		if(lp.exp_line && (!wanted || __atomic_load_n(&lp.exp_fault,__ATOMIC_ACQUIRE))){
 			/* Stop all line callbacks before touching the mailbox here. */
+			/* Remember a fault handoff across detach; the handler cannot run again. */
 			lx_os_irq_line_detach();
+			restore_pending=__atomic_load_n(&lp.exp_fault,__ATOMIC_ACQUIRE);
 			lp.exp_line=false;
 			(void)lx_os_option("p127_intx_detach");
 		}
@@ -248,7 +251,7 @@ poller(void *argument)
 				lx_os_irq_line_enable();
 			}else{
 				lp.exp_line=false;
-				if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option("p127_intx_fallback");
+				if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option("p127_intx_fallback_attach");
 			}
 		}
 		if(lp.exp_line){
@@ -271,6 +274,8 @@ poller(void *argument)
 		} else if (r == IRQ_HANDLED) {
 			lp.handled++;
 		}
+		/* Only after detach and ordinary polling has executed. */
+		if(restore_pending){(void)lx_os_option("p127_intx_poll_restored");restore_pending=false;}
 		lx_pause_ms(ms);
 	}
 	if(lp.exp_line){lx_os_irq_line_detach();lp.exp_line=false;(void)lx_os_option("p127_intx_detach");}
@@ -301,11 +306,11 @@ line_fired(void *argument)
 			lp.exp_irq_next=(lp.exp_irq_next+1)%101u;
 			if(lp.exp_irq_count<101u)lp.exp_irq_count++;
 			if(lp.exp_irq_count==101u && now-lp.exp_irq_times[lp.exp_irq_next]<=20000000ull){
-				if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option("p127_intx_fallback");
+				if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option("p127_intx_fallback_storm");
 			}
 		}
 		if((watchdog && r!=IRQ_NONE) || (!watchdog && r==IRQ_NONE && ++lp.exp_empty>=8)){
-			if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option("p127_intx_fallback");
+			if(!__atomic_exchange_n(&lp.exp_fault,true,__ATOMIC_ACQ_REL))(void)lx_os_option(watchdog?"p127_intx_fallback_missed":"p127_intx_fallback_empty");
 		}else if(!watchdog && r!=IRQ_NONE)lp.exp_empty=0;
 	}
 

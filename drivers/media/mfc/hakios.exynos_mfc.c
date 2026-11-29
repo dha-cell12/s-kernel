@@ -1233,6 +1233,8 @@ static bool p545_mfc_apply_locked(void){
     return true;
 }
 bool hakios_p127545_mfc_probe(void);
+/* 0: no MMIO mutation / retryable; 1: qualified; 2: hard failure. */
+unsigned hakios_p12713_mfc_probe(void);
 bool hakios_p127545_mfc_begin(uint64_t until);
 bool hakios_p127545_mfc_live(void);
 bool hakios_p127545_mfc_end(void);
@@ -1244,9 +1246,11 @@ bool hakios_p127545_mfc_qualified(void){
     bool ok=p545_mfc_ready && p545_mfc_qualified && !__atomic_load_n(&p545_mfc_revoke,__ATOMIC_ACQUIRE) && !p545_mfc_fault && !dead && mfc_close_clean;
     lck_mtx_unlock(mfc_lock);return ok;
 }
-bool hakios_p127545_mfc_probe(void){
-    if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return false;
+unsigned hakios_p12713_mfc_probe(void){
+    if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return 0;
     bool ok=false;
+    uint64_t attempts=p545_mfc_attempts;
+    if(dead || p545_mfc_fault){lck_mtx_unlock(mfc_lock);return 2;}
     p545_mfc_qualified=false;
     __atomic_store_n(&p545_mfc_revoke,0,__ATOMIC_RELEASE);
     if(p545_mfc_apply_locked()){
@@ -1264,8 +1268,10 @@ bool hakios_p127545_mfc_probe(void){
     }
     p545_mfc_qualified=ok && !p545_mfc_fault;
     ok=p545_mfc_qualified;
-    lck_mtx_unlock(mfc_lock);return ok;
+    unsigned result=ok?1u:(p545_mfc_fault || dead || p545_mfc_attempts!=attempts?2u:0u);
+    lck_mtx_unlock(mfc_lock);return result;
 }
+bool hakios_p127545_mfc_probe(void){return hakios_p12713_mfc_probe()==1;}
 bool hakios_p127545_mfc_begin(uint64_t until){
     if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return false;
     uint32_t saved=p545_mfc_saved,dbg=p545_mfc_dbg1;

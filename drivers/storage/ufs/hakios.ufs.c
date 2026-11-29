@@ -292,7 +292,12 @@ static uint64_t ufs_write_first = UFS_WRITE_FIRST;     /* its first block a writ
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
-static uint32_t p124_native_inflight,p12_read_inflight,p12_write_inflight;
+static uint32_t p124_native_inflight,p12_read_inflight,p12_write_inflight,p13_ufs_untracked;
+static uint64_t p13_ufs_io_seq[2];
+bool hakios_p12713_ufs_untracked(void);
+bool hakios_p12713_ufs_untracked(void){return __atomic_load_n(&p13_ufs_untracked,__ATOMIC_ACQUIRE)!=0;}
+extern bool hakios_p12713_ufs_enter(void);
+extern void hakios_p12713_ufs_leave(void);
 static uint64_t p124_read_ticks,p124_write_ticks,p124_read_n,p124_write_n;
 
 /* /dev/ufs_darwin_data: the minor number past every partition's, and the block size it is counted in */
@@ -740,6 +745,8 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	}
 	if (ufs_nufs_on) {
 		/* ufs=3: this kernel's own driver has the controller; the loader is not asked while it does */
+		bool floor_ref=hakios_p12713_ufs_enter(); /* before controller locks */
+        if(!floor_ref)__atomic_fetch_add(&p13_ufs_untracked,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p12_read_inflight,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p124_native_inflight,1,__ATOMIC_ACQ_REL);
 		uint64_t began=mach_absolute_time();
@@ -748,7 +755,12 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 		__atomic_fetch_add(&p124_read_n,1,__ATOMIC_RELAXED);
 		__atomic_fetch_sub(&p124_native_inflight,1,__ATOMIC_RELEASE);
 		__atomic_fetch_sub(&p12_read_inflight,1,__ATOMIC_RELEASE);
+		if(floor_ref)hakios_p12713_ufs_leave();
+        else __atomic_fetch_sub(&p13_ufs_untracked,1,__ATOMIC_RELEASE);
 
+        if((__atomic_fetch_add(&p13_ufs_io_seq[0],1,__ATOMIC_RELAXED)&127u)==0)
+            nufs_say("p12713-ufs-io: op=R begin_ticks=%llu end_ticks=%llu submit_pid=%d part=%u bytes=%llu error=%d sample=1in128\n",
+                (unsigned long long)began,(unsigned long long)mach_absolute_time(),proc_selfpid(),part,(unsigned long long)len,error);
 		if (error == 0) {
 			os_atomic_inc(&nufs_sum.reads_native, relaxed);
 			os_atomic_add(&nufs_sum.read_bytes, len, relaxed);
@@ -821,9 +833,13 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 		return EROFS;
 	}
 	per = ufs_buffer_size / nbs;
+    /* Pending reservation precedes write mutex. Never wait for ACPM
+     * while holding ufs_write_mtx or any lower controller lock. */
+    bool floor_ref=ufs_nufs_on && hakios_p12713_ufs_enter();
 	lck_mtx_lock(&ufs_write_mtx);
 	if (ufs_nufs_on) {
 		/* ufs=3: through this kernel's own driver, into USERDATA's window only; never the loader's way as well */
+        if(!floor_ref)__atomic_fetch_add(&p13_ufs_untracked,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p12_write_inflight,1,__ATOMIC_ACQ_REL);
 		__atomic_fetch_add(&p124_native_inflight,1,__ATOMIC_ACQ_REL);
 		uint64_t began=mach_absolute_time();
@@ -833,8 +849,14 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 		__atomic_fetch_sub(&p124_native_inflight,1,__ATOMIC_RELEASE);
 		__atomic_fetch_sub(&p12_write_inflight,1,__ATOMIC_RELEASE);
 		lck_mtx_unlock(&ufs_write_mtx);
+        if(floor_ref)hakios_p12713_ufs_leave();
+        else __atomic_fetch_sub(&p13_ufs_untracked,1,__ATOMIC_RELEASE);
+        if((__atomic_fetch_add(&p13_ufs_io_seq[1],1,__ATOMIC_RELAXED)&127u)==0)
+            nufs_say("p12713-ufs-io: op=W begin_ticks=%llu end_ticks=%llu submit_pid=%d part=%u bytes=%llu error=%d sample=1in128\n",
+                (unsigned long long)began,(unsigned long long)mach_absolute_time(),proc_selfpid(),part,(unsigned long long)len,error);
 		return error;
 	}
+    if(floor_ref)hakios_p12713_ufs_leave(); /* native ownership changed */
 	if (ufs_nufs && !ufs_nufs_on && ufs_dead) {
 		lck_mtx_unlock(&ufs_write_mtx);
 		return EIO;

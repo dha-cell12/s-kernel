@@ -1712,6 +1712,8 @@ struct hakios_sensor_rate {             /* one write() record; the same in userl
 extern int hakios_display_requested_on(void);
 static uint32_t p12_shub_request,p12_shub_fault,p12_shub_active,p12_shub_changes,p12_shub_restores;
 static uint32_t p12_shub_saved[2],p12_shub_restore_attempts[2];
+static uint32_t p13_shub_reason[2],p13_shub_requested[2],p13_shub_applied[2];
+static uint64_t p13_shub_at;
 static uint32_t rate_ms[SSP_SENSORS];           /* 0 = off, HAKIOS_SENSOR_RATE_BOOT = the boot's; under shub_lock */
 static volatile uint64_t rate_pending;          /* the sensors whose rate_ms run() has still to carry out */
 static bool rates_made;
@@ -1919,6 +1921,14 @@ static int p12712_shub_stats(__unused struct sysctl_oid *o,__unused void *a,__un
     return SYSCTL_OUT(req,out,strlen(out)+1);
 }
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_shub_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_shub_stats,"A","Rev12 throttle and restore witness");
+static int p12713_shub_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[240];snprintf(out,sizeof(out),"version=1 at=%llu gyro=%u,%u,%u mag=%u,%u,%u",
+        (unsigned long long)__atomic_load_n(&p13_shub_at,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&p13_shub_reason[0],__ATOMIC_RELAXED),__atomic_load_n(&p13_shub_requested[0],__ATOMIC_RELAXED),__atomic_load_n(&p13_shub_applied[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&p13_shub_reason[1],__ATOMIC_RELAXED),__atomic_load_n(&p13_shub_requested[1],__ATOMIC_RELAXED),__atomic_load_n(&p13_shub_applied[1],__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_shub_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_shub_stats,"A","Rev13 gyro/mag reason, requested, applied snapshot");
 static int
 p127_shub_sysctl(__unused struct sysctl_oid *oidp,__unused void *arg1,__unused int arg2,struct sysctl_req *req)
 {
@@ -2380,14 +2390,22 @@ p126_shub_interval(bool (*done)(void))
  * Boot streams only, no sensor/GNSS reader, restore before processing requests. */
 static void p12_shub_step(void){
     lck_mtx_lock(&shub_lock);
-    bool quiet=__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE) && !__atomic_load_n(&p12_shub_fault,__ATOMIC_ACQUIRE) &&
-        hakios_display_requested_on()==0 && !q_readers && !gnss_readers && !gnss_req_busy && !gnss_req_pending &&
-        !rate_pending && !console_cmd_pending && !(console_want_on|console_want_off);
+    unsigned deny=(!__atomic_load_n(&p12_shub_request,__ATOMIC_ACQUIRE)?1u:0u) |
+        (__atomic_load_n(&p12_shub_fault,__ATOMIC_ACQUIRE)?2u:0u) |
+        (hakios_display_requested_on()!=0?4u:0u) | (q_readers?8u:0u) |
+        (gnss_readers?16u:0u) | ((gnss_req_busy || gnss_req_pending)?32u:0u) |
+        (rate_pending?64u:0u) | ((console_cmd_pending || console_want_on || console_want_off)?128u:0u);
+    bool quiet=deny==0 && !q_readers && !gnss_readers;
     bool boot[2]={!rates_made || rate_ms[SSP_GYRO]==HAKIOS_SENSOR_RATE_BOOT,!rates_made || rate_ms[SSP_MAG]==HAKIOS_SENSOR_RATE_BOOT};
+    uint32_t requested[2]={rates_made?rate_ms[SSP_GYRO]:HAKIOS_SENSOR_RATE_BOOT,rates_made?rate_ms[SSP_MAG]:HAKIOS_SENSOR_RATE_BOOT};
     lck_mtx_unlock(&shub_lock);
     const uint8_t ids[2]={SSP_GYRO,SSP_MAG};
     for(unsigned i=0;i<2;i++){
         uint8_t id=ids[i];uint32_t old=__atomic_load_n(&p127_shub_rate[id],__ATOMIC_RELAXED);
+        unsigned reason=deny | (!boot[i]?256u:0u) | (!(ssp.enabled&(1ull<<id))?512u:0u) | (!old || old>=200?1024u:0u);
+        __atomic_store_n(&p13_shub_reason[i],reason,__ATOMIC_RELAXED);
+        __atomic_store_n(&p13_shub_requested[i],requested[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&p13_shub_applied[i],old,__ATOMIC_RELAXED);
         if(p12_shub_saved[i]){
             if(quiet && boot[i])continue;
             if(p12_shub_restore_attempts[i]>=3)continue;
@@ -2404,6 +2422,7 @@ static void p12_shub_step(void){
             else{__atomic_store_n(&p12_shub_fault,1,__ATOMIC_RELEASE);__atomic_store_n(&p12_shub_request,0,__ATOMIC_RELEASE);quiet=false;}
         }
     }
+    __atomic_store_n(&p13_shub_at,mach_absolute_time(),__ATOMIC_RELEASE);
 }
 static void
 run(void)

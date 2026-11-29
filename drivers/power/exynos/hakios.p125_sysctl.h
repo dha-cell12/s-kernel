@@ -113,6 +113,7 @@ p1273_floor_reason(unsigned mode)
     if(clusters[0].floor!=1053000 || target<clusters[0].dt_min)reason|=1u<<5;
     if(!hakios_p124_ufs_safe())reason|=1u<<6;
     if(hakios_p124_ufs_busy())reason|=1u<<7;
+    if(p13_ufs_block_floor())reason|=1u<<7;
     if(!__atomic_load_n(&touch_last,__ATOMIC_ACQUIRE))reason|=1u<<8;
     if(__atomic_load_n(&fingers,__ATOMIC_ACQUIRE))reason|=1u<<9;
     if(!hakios_p123_input_quiet(now))reason|=1u<<10;

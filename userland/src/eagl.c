@@ -259,7 +259,7 @@ struct image {
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
 	uint64_t sum;                   /* ... and what it added up to */
 	bool p1231_hash4_sum;           /* digest scheme; change forces conservative refresh */
-    bool p12710_hash_seen,p12710_baseline_stale;
+    bool p12710_hash_seen,p12710_baseline_stale,p13_uploaded;
     unsigned p12710_import_status,p12710_import_reason;
     uint64_t p12710_hash_bytes,p12710_hash_us;
     unsigned p12710_hash_n;
@@ -1485,7 +1485,13 @@ surface_to_texture(struct eagl *e, struct image *image)
     p9at=p1279_gl_on?now_us():0;
 	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
 	    image->format, image->type, base);
-    if(p1279_gl_on){e->p1279.teximage_us+=now_us()-p9at;e->p1279.upload_n++;e->p1279.upload_bytes+=row*(size_t)image->height;}
+    if(p1279_gl_on){
+        uint64_t elapsed=now_us()-p9at;
+        e->p1279.teximage_us+=elapsed;e->p1279.upload_n++;e->p1279.upload_bytes+=row*(size_t)image->height;
+        if(!image->p13_uploaded){e->p1279.p13_first_n++;e->p1279.p13_first_us+=elapsed;}
+        else{e->p1279.p13_refill_n++;e->p1279.p13_refill_us+=elapsed;}
+        image->p13_uploaded=true; /* first call, not a new correctness proof */
+    }
     s9_p11_reset(&image->p11_history);
     image->p12_upload_ok=false;
     if(adaptive_upload){
@@ -2548,6 +2554,15 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                 say("p1279-resumed-gl: ctx=%p frame=%u gap_us=%llu wall_us=%llu attach_us=%llu uploads=%u hash_bytes=%llu hash_us=%llu\n",
                     (void*)e,e->frames,(unsigned long long)(e->began-e->p1279.last),(unsigned long long)wall,(unsigned long long)e->attaching,e->uploads,
                     (unsigned long long)e->p1279.frame_hash_bytes,(unsigned long long)e->p1279.frame_hash_us);
+            /* Partition only the identical frame wall interval. Upload,
+             * hash and per-slot samples are nested and must not be added. */
+            if(e->began<=before && before<=sync_began && sync_began<=waited && waited<=after){
+                e->p1279.p13_draw+=before-e->began;
+                e->p1279.p13_present+=sync_began-before;
+                e->p1279.p13_sync+=waited-sync_began;
+                e->p1279.p13_copy+=after-waited;
+                e->p1279.p13_stage_wall+=wall;e->p1279.p13_stage_n++;
+            }else e->p1279.p13_stage_invalid++;
             s9_p1279_frame(&e->p1279,after,wall,e->attaching,e->uploads,
                 cpu_valid && cpu<=paired_wall, cpu,paired_wall);
             if(s9_p1279_report_due(&e->p1279,after)){
@@ -2558,6 +2573,10 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                     p->zero_frames,(unsigned long long)p->zero_wall,(unsigned long long)p->zero_hash_bytes,(unsigned long long)p->zero_hash_us,
                     (unsigned long long)p->hash_bytes,(unsigned long long)p->hash_us,p->hash_same,p->hash_dirty,
                     p->cpu_n,(unsigned long long)p->cpu,(unsigned long long)p->paired_wall);
+                say("p12713-gl-stage: ctx=%p n=%u invalid=%u wall_us=%llu draw_us=%llu pre_sync_us=%llu sync_us=%llu copy_us=%llu first_upload_n=%u first_upload_us=%llu refill_n=%u refill_us=%llu nested_upload=1\n",
+                    (void*)e,p->p13_stage_n,p->p13_stage_invalid,(unsigned long long)p->p13_stage_wall,(unsigned long long)p->p13_draw,
+                    (unsigned long long)p->p13_present,(unsigned long long)p->p13_sync,(unsigned long long)p->p13_copy,
+                    p->p13_first_n,(unsigned long long)p->p13_first_us,p->p13_refill_n,(unsigned long long)p->p13_refill_us);
                 for(unsigned k=0;k<P9_SHARE_REASONS;k++)if(p->share_n[k])
                     say("p1279-import: ctx=%p reason=%u count=%u bytes=%llu wall_us=%llu\n",(void*)e,k,p->share_n[k],
                         (unsigned long long)p->share_bytes[k],(unsigned long long)p->share_us[k]);
