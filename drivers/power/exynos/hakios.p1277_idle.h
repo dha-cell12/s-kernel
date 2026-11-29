@@ -23,6 +23,7 @@ static unsigned p12710_backoff_s,p12710_transient_aborts,p12710_last_subreason,p
 static uint64_t p12_idle_last,p12_off_ticks,p12_active_ticks,p12_eligible_ticks,p12_eligible_active_ticks;
 static uint64_t p13_floor_ticks,p13_suspend_ticks;
 static uint32_t p12_abort_cpu,p12_abort_ufs,p12_abort_input,p12_abort_thermal;
+static uint64_t p14_guard_claim,p14_guard_ready,p14_guard_at,p14_guard_sums;
 static uint64_t p12710_backoff_until;
 static const unsigned p1277_auto_modes[]={17u,33u,49u,65u,5u};
 static const uint32_t p1277_auto_rates[]={949000u,832000u,715000u,598000u};
@@ -65,7 +66,18 @@ static unsigned p12710_auto_guard_detail(uint64_t lease,unsigned *subreason){
      * suppress bit 1. The CPU bit and all earlier hard guards are intact. */
     bool io=(hakios_p124_ufs_busy() && !p13_ufs_can_bypass(lease,now)) || p13_ufs_suspend_expired(now);
     unsigned mask=(io?1u:0u) | (clusters[0].sum_now+clusters[1].sum_now>=200u?2u:0u);
-    if(mask){if(subreason)*subreason=mask;return 8;}
+    if(mask){
+        if(subreason && (mask&2u) && p1277_auto_state==P77_ACTIVE &&
+           lease==__atomic_load_n(&p1277_auto_lease,__ATOMIC_ACQUIRE)){
+            uint64_t seen=__atomic_load_n(&p14_guard_claim,__ATOMIC_RELAXED);
+            if(seen!=lease && __atomic_compare_exchange_n(&p14_guard_claim,&seen,lease,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){
+                __atomic_store_n(&p14_guard_at,now,__ATOMIC_RELAXED);
+                __atomic_store_n(&p14_guard_sums,((uint64_t)clusters[1].sum_now<<32)|clusters[0].sum_now,__ATOMIC_RELAXED);
+                __atomic_store_n(&p14_guard_ready,lease,__ATOMIC_RELEASE);
+            }
+        }
+        if(subreason)*subreason=mask;return 8;
+    }
     if(hakios_p9_panel_auto_on() && !hakios_p1277_panel_auto_compatible())return 6;
     return 0;
 }
@@ -441,6 +453,13 @@ static void p1277_auto_tick_locked(uint64_t now){
                 bool transient=p1279_profile && enabled && p12710_transient(p1277_auto_last_reason,p12710_last_subreason);
                 if(transient){
                     if(p1277_auto_last_reason==8){if(p12710_last_subreason&1u)p12_abort_ufs++;if(p12710_last_subreason&2u)p12_abort_cpu++;}
+                    if(p1277_auto_last_reason==8 && (p12710_last_subreason&2u) &&
+                       __atomic_load_n(&p14_guard_ready,__ATOMIC_ACQUIRE)==lease){
+                        uint64_t sums=__atomic_load_n(&p14_guard_sums,__ATOMIC_RELAXED);
+                        say("p12714-cpu-guard: lease=%llu at_ticks=%llu big_sum=%u lit_sum=%u witness=guard_sample_not_pid\n",
+                            (unsigned long long)lease,(unsigned long long)__atomic_load_n(&p14_guard_at,__ATOMIC_RELAXED),
+                            (unsigned)(sums>>32),(unsigned)sums);
+                    }
                     if(p1277_auto_last_reason==7)p12_abort_input++;
                     if(p1277_auto_last_reason==2)p12_abort_thermal++;
                     p12710_backoff(now);p1277_auto_samples=0;p1277_auto_stage_pass=false;

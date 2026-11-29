@@ -303,6 +303,7 @@ battery_temperature(int *raw_out)
 	return 2500;
 }
 
+extern void hakios_p12714_battery_sample(int hundredths,unsigned valid);
 static int last_adc = -1;              /* the thermistor's last reading, for the log */
 
 /* the gauge and the charger as one state; false if a read failed */
@@ -1083,6 +1084,7 @@ battery_thread(void *arg, __unused wait_result_t result)
 			failed = 0;
 			if (chg_diag_ticks && tick%chg_diag_ticks==0 && tick%60!=0)
 				chg_diag_say("periodic");
+			hakios_p12714_battery_sample(b.temperature_hundredths,last_adc>=0 && b.present);
 			hakios_battery_report(&b);
 			if (tick % 60 == 0) {
 				say_state("every 5 minutes", &b);

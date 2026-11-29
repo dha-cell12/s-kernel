@@ -68,6 +68,8 @@
 #include <sys/hakios.exynos_soc.h>
 #include "hakios.mali_va.h"
 #include "hakios.mali_lab_policy.h" /* opt-in runtime power/rail lab with portable policy tests */
+#include "hakios.thermal_provider.h"
+#include "hakios.p12714_policy.h"
 #include "hakios.p122_diag.h" /* pure read-only latency histogram and mode guards */
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -280,6 +282,8 @@ static uint32_t p13_anim_policy,p13_anim_reason;
 static uint64_t p13_anim_hits,p13_anim_bypass;
 extern bool hakios_p12713_anim_ready(uint64_t now);
 static bool p1277_dvs_fallback_locked(void);
+extern uint64_t hakios_exynos_tmu_age_ms(void);
+extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
 static uint32_t pll_mhz(void);
 static void g3d_lab_monitor_start(void);
 static void p5_monitor_snapshot(uint64_t now,uint64_t up_ns,uint32_t status,
@@ -309,6 +313,8 @@ static uint32_t p1279_irq_auto,p1279_irq_state; /* 0 manual/off,1 probation,2 ob
 static uint64_t p1279_wait0,p1279_late0;
 static uint32_t p11_dma_uncertain,p11_hash_policy;
 static bool p11_profile;
+static unsigned p14_gpu_floor_suppressed,p14_gpu_last_floor;
+static uint64_t p14_gpu_suppressed_windows;
 static uint32_t p1279_hash_mode; /* 0 legacy,2 full-range hash4 */
 static uint32_t mali_irq;                       /* boot-arg mali_irq=1 */
 static bool mali_irq_attached;
@@ -2349,6 +2355,11 @@ mali_submit_observed(uint64_t chain, bool fragment,struct p1273_wake_info *obs)
 		lck_mtx_unlock(&mali_job_lock);
 		return 0xff;
 	}
+    if(p1277_dvs_live && hakios_p12714_enabled() &&
+        (hakios_p12714_frame_budget()!=60 || hakios_exynos_tmu_zone_mc(2)>=70000 ||
+         hakios_exynos_tmu_zone_mc(2)<1000 || hakios_exynos_tmu_age_ms()>2000)){
+        if(!p1277_dvs_fallback_locked()){lck_mtx_unlock(&mali_job_lock);return 0xff;}
+    }
 	lck_mtx_lock(&mali_lock);
 	/* No previous job remains under this serialization. A stale IRQ
      * may have masked the line while idle; clear both slots first. */
@@ -3090,6 +3101,13 @@ gov_window(uint64_t now, uint64_t busy)
 			cap = 0;
 		}
 	}
+	if(hakios_p12714_enabled()){
+        unsigned stale=mc<1000 || hakios_exynos_tmu_age_ms()>2000;
+        unsigned thermal=p14_gpu_cap(mc,stale,gov_cap);
+        if(thermal<4)cap=MIN(cap,thermal);
+        if(stale || mc>=72000)p14_gpu_floor_suppressed=1;
+        else if(mc<68000)p14_gpu_floor_suppressed=0;
+    }
 	if (cap != gov_cap) {
 		say("mali: mali_gov: the G3D at %d.%d C: %u MHz at most now\n", mc / 1000, mc % 1000 / 100, g3d_rates[cap].mhz);
 		gov_capped += cap < gov_cap;
@@ -3151,6 +3169,11 @@ gov_window(uint64_t now, uint64_t busy)
 					__atomic_fetch_add(&p123_eligible_windows,1,__ATOMIC_RELAXED);
 				}else __atomic_fetch_add(&p123_bypass_windows,1,__ATOMIC_RELAXED);
 			}
+			if(p14_gpu_floor_suppressed){
+                effective_floor=0;p14_gpu_suppressed_windows++;
+            }
+            p14_gpu_last_floor=effective_floor;
+            p12_floor_effective=effective_floor;
 			while (floor + 1 < GOV_LEVELS && g3d_rates[floor].mhz < effective_floor) {
 				floor++;
 			}
@@ -3287,6 +3310,9 @@ gov_rebase(void)
         return true;
     }
     if (p1277_dvs_live) {
+        if(hakios_p12714_enabled() && (hakios_p12714_frame_budget()!=60 ||
+           hakios_exynos_tmu_zone_mc(2)>=70000 || hakios_exynos_tmu_age_ms()>2000))
+            return p1277_dvs_fallback_locked();
         if (!p1272_power_present()) { (void)p1277_dvs_fallback_locked(); return false; }
         if (gov_level >= GOV_LEVELS || !p1277_dvs_table_ok())return p1277_dvs_fallback_locked();
         if (!rail_set(gov_vsel(gov_level))) return p1277_dvs_fallback_locked();
@@ -3594,6 +3620,11 @@ p1277_gpu_dvs_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int
         lck_mtx_unlock(&mali_job_lock);return 0;
     }
     if(p1277_dvs_live){lck_mtx_unlock(&mali_job_lock);return 0;}
+    if(hakios_p12714_enabled() && (p12_dvs_floor_uv!=850000u ||
+       hakios_p12714_frame_budget()!=60 || hakios_exynos_tmu_age_ms()>2000 ||
+       hakios_exynos_tmu_zone_mc(2)<1000 || hakios_exynos_tmu_zone_mc(2)>=65000)){
+        lck_mtx_unlock(&mali_job_lock);return EPERM;
+    }
     if(!mali_acpm || p12_floor_policy || __atomic_load_n(&p11_dma_uncertain,__ATOMIC_ACQUIRE) ||
         (p12_dvs_floor_uv==800000u && !p12_dvs_850_ok)){lck_mtx_unlock(&mali_job_lock);return EPERM;}
     if(p1277_dvs_failed || g3d_lab_fault || gov_dvs || !gov_on || !p9_auto_gpu ||
@@ -3721,6 +3752,7 @@ static int p12712_dvs_floor_sysctl(__unused struct sysctl_oid *o,__unused void *
     int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
     if(v!=850 && v!=800)return EINVAL;
     if(!lck_mtx_try_lock(&mali_job_lock))return EBUSY;
+    if(hakios_p12714_enabled() && v!=850){lck_mtx_unlock(&mali_job_lock);return EPERM;}
     if(p1277_dvs_live || !p11_profile || g3d_lab_fault || p1277_dvs_failed || (v==800 && !p12_dvs_850_ok)){lck_mtx_unlock(&mali_job_lock);return EPERM;}
     p12_dvs_floor_uv=(uint32_t)v*1000u;lck_mtx_unlock(&mali_job_lock);return 0;
 }
@@ -3739,6 +3771,15 @@ static int p12712_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12712_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12712_revision_sysctl,"I","Rev12 revision");
 static int p12713_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){int v=13;return SYSCTL_OUT(req,&v,sizeof(v));}
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_revision_sysctl,"I","Rev13 revision");
+static int p12714_revision_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){int v=14;return SYSCTL_OUT(req,&v,sizeof(v));}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12714_revision,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12714_revision_sysctl,"I","Rev14 revision");
+static int p12714_gpu_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[256];snprintf(out,sizeof(out),"version=1 suppress=%u effective_floor=%u suppressed_windows=%llu cap_mhz=%u fps=%u",
+        p14_gpu_floor_suppressed,p14_gpu_last_floor,(unsigned long long)p14_gpu_suppressed_windows,
+        gov_cap<GOV_LEVELS?g3d_rates[gov_cap].mhz:0,hakios_p12714_frame_budget());
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12714_gpu_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12714_gpu_stats,"A","Rev14 GPU thermal policy witness");
 static int p12711_hash_policy_sysctl(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     int v=(int)__atomic_load_n(&p11_hash_policy,__ATOMIC_ACQUIRE);
     int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);

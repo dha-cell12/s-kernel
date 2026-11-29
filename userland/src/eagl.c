@@ -1260,6 +1260,12 @@ surface_changed(struct eagl *e, struct image *image)
         !__atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE) &&
         p11_eligible(e,image,&p11_span) && p11_span==size;
     uint32_t p12_seed=p12_candidate?IOSurfaceGetSeed(surface):0;
+    if(p1279_gl_on && e->p11_mode==2){
+        unsigned why=!image->p12_upload_ok?0:!hash4||!still_seldom?1:
+            __atomic_load_n(&p11_sampling_retired,__ATOMIC_ACQUIRE)?2:!p12_candidate?3:
+            p0_force_dirty||image->p12710_baseline_stale||p12_seed!=image->seed?4:5;
+        e->p1279.p14_hash_reason[why]++;
+    }
     if(!p12_candidate || p0_force_dirty || image->p12710_baseline_stale || p12_seed!=image->seed){
         s9_p11_reset(&image->p11_history);
         if(p12_candidate && p12_seed!=image->seed)p0_force_dirty=true;
@@ -2577,6 +2583,11 @@ frame_end(struct eagl *e, bool finished, enum s9_p4_end_reason end_reason)
                     (void*)e,p->p13_stage_n,p->p13_stage_invalid,(unsigned long long)p->p13_stage_wall,(unsigned long long)p->p13_draw,
                     (unsigned long long)p->p13_present,(unsigned long long)p->p13_sync,(unsigned long long)p->p13_copy,
                     p->p13_first_n,(unsigned long long)p->p13_first_us,p->p13_refill_n,(unsigned long long)p->p13_refill_us);
+                say("p12714-gl-draw: pid=%d ctx=%p arrays_n=%u arrays_native_us=%llu arrays_other_us=%llu elements_n=%u elements_native_us=%llu elements_other_us=%llu sampled=1in16 nested=1\n",
+                    getpid(),(void*)e,p->p14_arrays_n,(unsigned long long)p->p14_arrays_native,(unsigned long long)p->p14_arrays_other,
+                    p->p14_elements_n,(unsigned long long)p->p14_elements_native,(unsigned long long)p->p14_elements_other);
+                say("p12714-hash-admission: pid=%d ctx=%p upload_not_ready=%u hash_disabled=%u retired=%u ineligible=%u dirty_or_seed=%u eligible=%u\n",
+                    getpid(),(void*)e,p->p14_hash_reason[0],p->p14_hash_reason[1],p->p14_hash_reason[2],p->p14_hash_reason[3],p->p14_hash_reason[4],p->p14_hash_reason[5]);
                 for(unsigned k=0;k<P9_SHARE_REASONS;k++)if(p->share_n[k])
                     say("p1279-import: ctx=%p reason=%u count=%u bytes=%llu wall_us=%llu\n",(void*)e,k,p->share_n[k],
                         (unsigned long long)p->share_bytes[k],(unsigned long long)p->share_us[k]);
@@ -4844,6 +4855,8 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	bool plain;
 
 	EAGL_ENTER(e, 0x210);
+    bool p14_sample=p1279_gl_on && ((e->p1279.p14_draw_serial++&15u)==0);
+    uint64_t p14_begin=p14_sample?now_us():0,p14_native=0;
 	drawing(e);
 	count_spans(e, mode, count);
 	e->draws++;
@@ -4858,11 +4871,15 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (skipping != 0 && skip_draw(e)) {
 		/* glskip=N: nothing is drawn, so that what this program puts there can be seen missing */
 	} else if (group_draw_begin(e, enabled)) {
+        uint64_t start=p14_sample?now_us():0;
 		glDrawArrays(mode, first, count);
+        if(p14_sample)p14_native+=now_us()-start;
 		group_draw_end(e, enabled);
 	} else {
 		plain = plain_draw_begin(e, enabled);
+        uint64_t start=p14_sample?now_us():0;
 		glDrawArrays(mode, first, count);
+        if(p14_sample)p14_native+=now_us()-start;
 		if (plain) {
 			plain_draw_end(e, enabled);
 		}
@@ -4870,7 +4887,8 @@ my_glDrawArrays(void *context, GLenum mode, GLint first, GLsizei count)
 	if (trace_listed) {
 		trace_placed_look(e);
 	}
-	EAGL_LEAVE(e, 0x210);
+	if(p14_sample){uint64_t total=now_us()-p14_begin;e->p1279.p14_arrays_n++;e->p1279.p14_arrays_native+=p14_native;e->p1279.p14_arrays_other+=total>=p14_native?total-p14_native:0;}
+    EAGL_LEAVE(e, 0x210);
 	if (eagl_tracing) {
 		trace_pixels(e);
 	}
@@ -4922,6 +4940,7 @@ my_glDrawElements(void *context, GLenum mode, GLsizei count, GLenum type, const 
 		e->diag.draw_samples++;
 		e->diag.draw_native_us += draw_native;
 		e->diag.draw_other_us += total >= draw_native ? total - draw_native : 0;
+        if(p1279_gl_on){e->p1279.p14_elements_n++;e->p1279.p14_elements_native+=draw_native;e->p1279.p14_elements_other+=total>=draw_native?total-draw_native:0;}
 	}
 	EAGL_LEAVE(e, 0x220);
 	if (eagl_tracing) {
@@ -5605,6 +5624,8 @@ my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	contexts[place] = e;
+	say("p12714-gl-context: pid=%d proc=%s ctx=%p api=%lu library=%s renderer=%s\n",getpid(),getprogname(),(void*)e,api,hakios_gl_library(),
+        (const char*)glGetString(GL_RENDERER));
 	say("hakios-gl: an OpenGL ES %lu context for CoreAnimation, by %s: %s; %s; shaders %s\n", api, hakios_gl_library(),
 	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
 	    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));

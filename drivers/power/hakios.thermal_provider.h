@@ -28,4 +28,15 @@ const char *hakios_thermal_provider_name(void);
 /* For other drivers (a GPU or modem that wants to back off): the hottest temperature, in millidegrees; -273000: not read. */
 int hakios_thermal_max_mc(void);
 
+/* Rev14 shared state, initialized by the Exynos paired TMU only. */
+void hakios_p12714_enable(void);
+unsigned hakios_p12714_enabled(void);
+unsigned hakios_p12714_frame_budget(void);
+void hakios_p12714_ceiling(unsigned requested,unsigned attainable,unsigned measured);
+unsigned hakios_p12714_sample(int big,int lit,int gpu,int hottest);
+void hakios_p12714_battery_sample(int hundredths,unsigned valid);
+void hakios_p12714_denied_set(void);
+void hakios_p12714_measure(unsigned mhz);
+unsigned hakios_p12714_stop_claim(void);
+void hakios_p12714_vsync_witness(unsigned limited,unsigned delivered);
 #endif /* _HAKIOS_THERMAL_PROVIDER_H_ */

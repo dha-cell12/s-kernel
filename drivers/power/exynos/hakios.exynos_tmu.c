@@ -366,7 +366,15 @@ look(void)
 			strlcpy(temp_hottest, tmu_zones[hot].name, sizeof(temp_hottest));
 		}
 	}
-	if (good == 0) {
+	unsigned p14_stop=hakios_p12714_sample(last_zone_mc[0],last_zone_mc[1],last_zone_mc[2],
+        good?hottest:NOT_READ_MC);
+    if(p14_stop && steps>=3 && !stopping && hakios_p12714_stop_claim()){
+        stopping=true;
+        say("p12714-thermal: critical stop reason=%u SoC=%d battery_cached=%d\n",p14_stop,good?hottest:NOT_READ_MC,battery);
+        power_off_or_return();
+        return;
+    }
+    if (good == 0) {
 		if (reads == 1 || reads % 60 == 0) {
 			say("tmu: no sensor gives a reading (%s): is the block running? (step 1's CORE_EN; tmu_enable=1)\n", list);
 		}
@@ -406,7 +414,7 @@ look(void)
 		say("tmu: 3: %s %s C (limit %u), battery %d C (limit %u): %d of %d reads in a row\n", tmu_zones[hot].name, one, stop_celsius,
 		    battery, batt_stop_celsius, strikes, STRIKES);
 	}
-	if (strikes >= STRIKES && !stopping) {
+	if (strikes >= STRIKES && !stopping && hakios_p12714_stop_claim()) {
 		stopping = true;
 		say("\n--- tmu: TOO HOT: %s reads %s C (tmu_stop=%u, Android's hot trip %d), battery %d C (tmu_batt_stop=%u), %d reads "
 		    "in a row ---\n--- tmu: %s ---\n--- tmu: sensors: %s ---\n", tmu_zones[hot].name, one, stop_celsius,
@@ -468,8 +476,11 @@ exynos_tmu_init(void)
 {
 	uint32_t value = 0, enable = 0, ungate = 0;
 
+	uint32_t paired=0;
+    bool rev14=PE_parse_boot_argn("p1279",&paired,sizeof(paired)) && paired==1;
 	if (!PE_parse_boot_argn("tmu", &steps, sizeof(steps)) || steps == 0) {
-		return;
+        if(!rev14)return;
+        steps=3;
 	}
 	steps = steps > 3 ? 3 : steps;
 	if (PE_parse_boot_argn("tmu_poll", &value, sizeof(value)) && value >= 200 && value <= 60000) {
@@ -484,7 +495,13 @@ exynos_tmu_init(void)
 	if (PE_parse_boot_argn("tmu_batt_stop", &value, sizeof(value)) && (value == 0 || (value >= 40 && value <= 80))) {
 		batt_stop_celsius = value;
 	}
-	(void)PE_parse_boot_argn("tmu_off", &power_off, sizeof(power_off));
+	if(rev14){
+        steps=3; poll_ms=1000;
+        /* Keep legacy backstops; Rev14 supervisor owns lower limits and
+         * counts new battery ADC generations rather than cached repeats. */
+        hakios_p12714_enable();
+    }
+    (void)PE_parse_boot_argn("tmu_off", &power_off, sizeof(power_off));
 	(void)PE_parse_boot_argn("tmu_enable", &enable, sizeof(enable));
 	(void)PE_parse_boot_argn("tmu_ungate", &ungate, sizeof(ungate));
 	say("tmu: steps 1-%u (1 reads, 2 publishes kern.hakios.temp, 3 acts); every %u ms%s\n", steps, poll_ms,

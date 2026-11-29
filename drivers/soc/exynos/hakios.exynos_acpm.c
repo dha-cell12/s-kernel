@@ -466,8 +466,11 @@ hakios_acpm_request(uint32_t id, uint32_t cmd[4])
 	if (id == HAKIOS_ACPM_CH_DVFS && cmd[2] != 1 &&
 	    (cmd[0] == 0 || (cmd[0] == 2 && cmd[1] == 455000))) {
 		uint32_t paired = 0;
-		if (PE_parse_boot_argn("p12754", &paired, sizeof(paired)) && paired == 1)
+		if (PE_parse_boot_argn("p12754", &paired, sizeof(paired)) && paired == 1){
+            extern void hakios_p12714_denied_set(void);
+            if(cmd[0]==2)hakios_p12714_denied_set();
 			return EPERM;
+        }
 	}
 	if (!acpm_ready || id >= CHANNELS_MOST || !channels[id].usable) {
 		return ENXIO;

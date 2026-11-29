@@ -157,6 +157,8 @@
 #include "hakios.p12_thermal.h"
 #include "hakios.p12781_active.h"
 #include "hakios.p12713_floor.h"
+#include "hakios.thermal_provider.h"
+#include "hakios.p12714_policy.h"
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -533,7 +535,11 @@ hakios_exynos_cpufreq_frame(void)
 	/* Only 11..22ms of uninterrupted real presents can authorize the
 	 * reduced work-target. One late present (>22ms) invalidates proof and
 	 * holds the stock target for 3s; a resumed touch does so immediately. */
-	if (before != 0 && now >= before) {
+	unsigned budget=hakios_p12714_frame_budget();
+    if(budget && budget<60){
+        /* Do not qualify the old 60Hz reduced-work/boost pilot from paced frames. */
+        __atomic_store_n(&p12_frame_streak,0,__ATOMIC_RELEASE);
+    }else if (before != 0 && now >= before) {
 		uint64_t gap_ns = 0;
 		absolutetime_to_nanoseconds(now - before, &gap_ns);
 		if (gap_ns >= 11ull * NSEC_PER_MSEC && gap_ns <= 22ull * NSEC_PER_MSEC &&
@@ -549,9 +555,11 @@ hakios_exynos_cpufreq_frame(void)
 			}
 		}
 	}
-	if (now - before <= moving_span) {
-		__atomic_fetch_add(now - before > late_span ? &frames_late : &frames_on_time, 1, __ATOMIC_RELAXED);
-	}
+	if (before && now>=before && now-before<=moving_span) {
+        uint64_t deadline=late_span;
+        if(budget && budget<60)nanoseconds_to_absolutetime((4ull*NSEC_PER_SEC)/(3ull*budget),&deadline);
+        __atomic_fetch_add(now-before>deadline?&frames_late:&frames_on_time,1,__ATOMIC_RELAXED);
+    }
 	__atomic_fetch_add(&frame_count, 1, __ATOMIC_RELAXED);
 	if (!boost_on(before, frame_span, now)) {
 		if (__atomic_load_n(&p6_mode,__ATOMIC_RELAXED))
@@ -1104,6 +1112,11 @@ ceiling_now(struct cluster *c)
         max=off_cap;
         __atomic_fetch_add(&p13_big_cap_hits,1,__ATOMIC_RELAXED);
     }
+	if(c==&clusters[0] && p1279_profile){
+        uint32_t requested=c->levels[level_at_most(c,max)];
+        max=p14_attainable(requested,1);
+        hakios_p12714_ceiling(requested,max,c->cur);
+    }
 	return c->levels[level_at_most(c, max)];
 }
 
@@ -1493,6 +1506,9 @@ set_rate(struct cluster *c, uint32_t khz, uint32_t max)
 		ocp_level(khz);         /* (cpufreq_ocp=1 only: before the change, as exynos-ocp's PRECHANGE notifier) */
 	}
 	began = mach_absolute_time();
+	if(c==&clusters[0] && p1279_profile && khz<598000u){
+        khz=598000u;if(max<598000u)hakios_p12714_ceiling(max,598000u,c->cur);
+    }
 	e = dvfs_request(c->index, khz, answer);
 
 	residency(c, began);
@@ -1956,6 +1972,7 @@ summary(uint64_t seconds)
 	bool touched, framed;
 
 	l->measured = measure_mhz(l);
+    if(p1279_profile)hakios_p12714_measure(l->measured);
 	bool skip_big=p1274_skip_big_measure();
 	b->measured = skip_big?0:measure_mhz(b);
 	p1274_measure_sample(mach_absolute_time(),skip_big);

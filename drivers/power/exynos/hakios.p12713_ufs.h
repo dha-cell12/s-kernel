@@ -135,6 +135,8 @@ static int p12713_ufs_hold_sysctl(__unused struct sysctl_oid *o,__unused void *a
     int v=(int)__atomic_load_n(&p13_ufs_hold_ms,__ATOMIC_ACQUIRE);
     int e=sysctl_io_number(req,v,sizeof(v),&v,NULL);if(e || !req->newptr)return e;
     if(v!=0 && v!=200 && v!=500)return EINVAL;
+    /* Rev14: timeout does not prove stock restore. Refuse unsafe admission. */
+    if(v)return ENOTSUP;
     if(v && (!p1279_profile || !gov_running || gov_policy!=2 ||
        !hakios_p124_ufs_safe() || !__atomic_load_n(&p1277_auto_enabled,__ATOMIC_ACQUIRE) ||
        __atomic_load_n(&p1277_auto_stage,__ATOMIC_ACQUIRE)<5 ||
@@ -142,7 +144,7 @@ static int p12713_ufs_hold_sysctl(__unused struct sysctl_oid *o,__unused void *a
     __atomic_store_n(&p13_ufs_hold_ms,(uint32_t)v,__ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_ufs_hold,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_ufs_hold_sysctl,"I","Rev13 optional native UFS floor handshake 0/200/500ms holdoff");
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12713_ufs_hold,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12713_ufs_hold_sysctl,"I","Rev14 UFS floor handshake unavailable pending verified safe rollback; only 0");
 static int p12713_ufs_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
     char out[400];uint64_t s=__atomic_load_n(&p13_ufs_gate,__ATOMIC_ACQUIRE),ns=0,mx=0;
     absolutetime_to_nanoseconds(__atomic_load_n(&p13_ufs_wait_ticks,__ATOMIC_RELAXED),&ns);

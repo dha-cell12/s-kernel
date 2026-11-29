@@ -68,6 +68,7 @@
 #include <sys/hakios.exynos_pcie.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -839,7 +840,21 @@ hakios_exynos_pcie_say_dma(const char *when)
 	    ep_cap ? cfg_rd(ep_cap + 8) >> 16 : 0xffff, ep_cap ? cfg_rd(ep_cap + 8) & 0xffff : 0xffff, rd(elbi, ELBI_IRQ_PULSE));
 }
 
-/* exynos_pcie_irq_handler()'s first two lines: what is latched, written back to clear it */
+/* Passive ACK witness: no new write or change of ACK ordering. */
+static uint64_t p14_ack_n,p14_ack_samples,p14_ack_inta,p14_ack_other;
+static uint32_t p14_ack_before,p14_ack_after;
+static int p12714_wifi_ack(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[200];snprintf(out,sizeof(out),"version=1 calls=%llu sampled=%llu inta=%llu other_asserts=%llu before=%08x after=%08x",
+        (unsigned long long)__atomic_load_n(&p14_ack_n,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&p14_ack_samples,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&p14_ack_inta,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&p14_ack_other,__ATOMIC_RELAXED),
+        __atomic_load_n(&p14_ack_before,__ATOMIC_RELAXED),__atomic_load_n(&p14_ack_after,__ATOMIC_RELAXED));
+    return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12714_wifi_ack,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12714_wifi_ack,"A","Rev14 sampled W1C latch witness");
+ /* exynos_pcie_irq_handler()'s first two lines: what is latched, written back to clear it */
 uint32_t
 hakios_exynos_pcie_intx_ack(void)
 {
@@ -850,6 +865,14 @@ hakios_exynos_pcie_intx_ack(void)
 	}
 	latched = rd(elbi, ELBI_IRQ_PULSE);
 	wr(elbi, ELBI_IRQ_PULSE, latched);
+    uint64_t n=__atomic_add_fetch(&p14_ack_n,1,__ATOMIC_RELAXED);
+    if(latched&1u)__atomic_fetch_add(&p14_ack_inta,1,__ATOMIC_RELAXED);
+    if(latched&(ELBI_INTX_ASSERTS&~1u))__atomic_fetch_add(&p14_ack_other,1,__ATOMIC_RELAXED);
+    if((n&63u)==1u){
+        __atomic_store_n(&p14_ack_before,latched,__ATOMIC_RELAXED);
+        __atomic_store_n(&p14_ack_after,rd(elbi,ELBI_IRQ_PULSE),__ATOMIC_RELAXED);
+        __atomic_fetch_add(&p14_ack_samples,1,__ATOMIC_RELEASE);
+    }
 	return latched;
 }
 

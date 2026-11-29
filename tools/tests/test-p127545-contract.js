@@ -35,8 +35,8 @@ assert(bt.includes('active_probe=0') && bt.includes('epoch==p545_hci_epoch') && 
 const mfc=read('drivers/media/mfc/hakios.exynos_mfc.c'),cam=read('drivers/camera/exynos/hakios.exynos_camera.c');
 assert(mfc.includes('P545_MFC_QCH 0x302cu') && mfc.includes('p545_mfc_auto=(q&~QCH_REQ)|P545_MFC_AUTO'));
 assert(mfc.includes('self_test();\n            ok=mfc_crc_ok') && mfc.includes('thread_call_enter_delayed(p545_mfc_timer,until)'));
-assert(mfc.includes('if(!p545_mfc_irq_enter())return;') && mfc.includes('if(!p545_mfc_irq_close())return false;'));
-assert(mfc.includes('(!irq_wanted || irq_on)') && mfc.includes('irq_missed==missed_before') && mfc.includes('p545_mfc_irq_review++'));
+assert(mfc.includes('if(!p545_mfc_irq_enter())return;') && mfc.includes('if(!p545_mfc_irq_close())return p14_mfc_preflight_fail(2048u);'));
+assert(mfc.includes('(irq_wanted&&!irq_on?32u:0u)') && mfc.includes('irq_missed==missed_before') && mfc.includes('p545_mfc_irq_review++'));
 assert(host.includes('function P127545-MfcIrqEvidence') && host.includes('QCH post-A1 MFC IRQ evidence missing'));
 assert(cam.includes('p545_cam_leaf=cam_rear?0x3020u:QCH_CSIS1') && cam.includes('p545_cam_auto=(q&~QCH_REQ)|1u'));
 assert(cam.includes('p545_cam_qualified=p545_cam_good') && cam.includes('!stream_running && !stream_readers'));

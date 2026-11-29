@@ -1161,9 +1161,17 @@ static bool p545_mfc_access(void){
         (rd(cmu_top,TOP_GATE)&(GATE_MANUAL|GATE_ON))==(GATE_MANUAL|GATE_ON) &&
         (rd(cmu_mfc,MFC_BUS_USER)&((1u<<4)|(1u<<7)))==(1u<<4);
 }
-static bool p545_mfc_idle(void){
-    return p545_mfc_ready && !dead && fw_up && mfc_crc_ok && mfc_close_clean &&
-        (!irq_wanted || irq_on) && !mfc_opens && !I.open && p545_mfc_access();
+static uint32_t p14_mfc_reason,p14_mfc_q,p14_mfc_dbg,p14_mfc_busy;
+static unsigned p14_mfc_idle_reason(void){
+    unsigned reason=(!p545_mfc_ready?1u:0u)|(dead?2u:0u)|(!fw_up?4u:0u)|
+        (!mfc_crc_ok?8u:0u)|(!mfc_close_clean?16u:0u)|
+        (irq_wanted&&!irq_on?32u:0u)|(mfc_opens||I.open?64u:0u);
+    if(!reason && !p545_mfc_access())reason|=128u;
+    return reason;
+}
+static bool p14_mfc_preflight_fail(unsigned reason){
+    p14_mfc_reason=reason;p14_mfc_busy++;
+    return false;
 }
 static bool p545_mfc_restore_locked(bool preempt){
     if(!p545_mfc_active)return !p545_mfc_fault;
@@ -1198,19 +1206,28 @@ static void p545_mfc_expire(__unused thread_call_param_t a,__unused thread_call_
     lck_mtx_unlock(mfc_lock);
 }
 static bool p545_mfc_apply_locked(void){
-    if(!p545_mfc_idle() || p545_mfc_active || p545_mfc_fault || !p545_mfc_timer)return false;
-    if(!p545_mfc_irq_close())return false;
+    unsigned reason=p14_mfc_idle_reason();
+    if(reason || p545_mfc_active || p545_mfc_fault || !p545_mfc_timer)
+        return p14_mfc_preflight_fail(reason|(p545_mfc_active?256u:0u)|(p545_mfc_fault?512u:0u)|(!p545_mfc_timer?1024u:0u));
+    if(!p545_mfc_irq_close())return p14_mfc_preflight_fail(2048u);
     /* Only the documented MFC functional leaf, with known forced baseline.
      * No IP reads until the IRQ exclusion gate has been closed. */
     uint32_t q=rd(cmu_mfc,P545_MFC_QCH),dbg=rd(cmu_mfc,P545_MFC_DBG);
+    p14_mfc_q=q;p14_mfc_dbg=dbg;
     if((q&7u)!=QCH_REQ || dbg!=4u || irq_answer || R(HOST2RISC_INT) || R(RISC2HOST_INT)){
-        (void)p545_mfc_irq_open();return false;
+        unsigned why=((q&7u)!=QCH_REQ?4096u:0u)|(dbg!=4u?8192u:0u);
+        if(!why)why=16384u;
+        if(!p545_mfc_irq_open()){p545_mfc_fault++;why|=65536u;}
+        return p14_mfc_preflight_fail(why);
     }
     IODelay(20);
     if(rd(cmu_mfc,P545_MFC_QCH)!=q || rd(cmu_mfc,P545_MFC_DBG)!=dbg || !p545_mfc_irq_clean() ||
        irq_answer || R(HOST2RISC_INT) || R(RISC2HOST_INT)){
-        (void)p545_mfc_irq_open();return false;
+        unsigned why=32768u;
+        if(!p545_mfc_irq_open()){p545_mfc_fault++;why|=65536u;}
+        return p14_mfc_preflight_fail(why);
     }
+    p14_mfc_reason=0;
     p545_mfc_saved=q;p545_mfc_dbg0=dbg;p545_mfc_auto=(q&~QCH_REQ)|P545_MFC_AUTO;
     p545_mfc_attempts++;p545_mfc_active=true;p545_mfc_start=mach_absolute_time();
     __atomic_store_n(&p545_mfc_restore_pending,1,__ATOMIC_RELEASE);
@@ -1311,6 +1328,13 @@ static int p545_mfc_stats(__unused struct sysctl_oid *o,__unused void *a,__unuse
 }
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios,OID_AUTO,p127545_mfc_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p545_mfc_stats,"A","MFC isolated auto-QCH trial and rollback witness");
+static int p12714_mfc_stats(__unused struct sysctl_oid *o,__unused void *a,__unused int b,struct sysctl_req *req){
+    char out[160];if(!mfc_lock || !lck_mtx_try_lock(mfc_lock))return EBUSY;
+    snprintf(out,sizeof(out),"version=1 busy=%u reason=%u qch_last=%x dbg_last=%x",p14_mfc_busy,p14_mfc_reason,p14_mfc_q,p14_mfc_dbg);
+    lck_mtx_unlock(mfc_lock);return SYSCTL_OUT(req,out,strlen(out)+1);
+}
+SYSCTL_PROC(_kern_hakios,OID_AUTO,p12714_mfc_stats,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_KERN,NULL,0,p12714_mfc_stats,"A","Rev14 preflight only");
+
 
 static int
 mfc_open(dev_t dev __unused, int flags __unused, int type __unused, proc_t p __unused)

@@ -215,7 +215,7 @@ look(void)
 	} else {
 		strikes = 0;
 	}
-	if (strikes >= 3 && !stopping) {
+	if (strikes >= 3 && !stopping && hakios_p12714_stop_claim()) {
 		stopping = true;
 		text_of(one, sizeof(one), hottest);
 		say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u three times in a row: back to the loader ---\n",

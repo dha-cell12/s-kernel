@@ -1,0 +1,14 @@
+const assert=require('assert'),fs=require('fs'),path=require('path');
+const read=p=>fs.readFileSync(path.join(__dirname,'../..',p),'utf8');
+const u=read('drivers/power/exynos/hakios.p12713_ufs.h'),t=read('drivers/power/exynos/hakios.exynos_tmu.c'),a=read('drivers/soc/exynos/hakios.exynos_acpm.c'),g=read('drivers/gpu/mali/hakios.mali.c'),m=read('drivers/media/mfc/hakios.exynos_mfc.c'),p=read('drivers/power/hakios.thermal_provider.c'),v=read('xnu/p12714-vsync.mjs');
+assert(u.includes('if(v)return ENOTSUP;'));
+assert(t.includes('hakios_p12714_stop_claim()')&&t.includes('hakios_p12714_sample('));
+assert(a.includes('hakios_p12714_denied_set()')&&a.includes('455000'));
+assert(g.includes('p12714_revision')&&g.includes('p14_gpu_cap('));
+assert(m.includes('if(!p545_mfc_irq_close())return p14_mfc_preflight_fail(2048u);'));
+assert(m.includes('if(!p545_mfc_irq_open()){p545_mfc_fault++;why|=65536u;}'));
+assert(p.includes('scope=notifications_only')&&p.includes('hakios_p12714_battery_sample'));
+assert(v.includes('partial or drifted overlay')&&v.includes('retain physical refresh and lock'));
+assert(read('xnu/fork.sh').includes('node "$HERE/p12714-vsync.mjs"'));
+assert(read('userland/src/eagl.c').includes('p12714-gl-draw:'));
+console.log('Rev14 source contract PASS');
